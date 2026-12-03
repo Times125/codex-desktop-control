@@ -30,6 +30,7 @@ import argparse
 import ctypes
 from datetime import datetime, timezone
 import glob
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -292,8 +293,187 @@ def sanitize_key(value: str) -> str:
     return safe
 
 
-def binding_path(state_dir: Path) -> Path:
+def bindings_dir(state_dir: Path) -> Path:
+    return ensure_private_dir(state_dir / "bindings")
+
+
+def legacy_binding_path(state_dir: Path) -> Path:
     return state_dir / "binding.json"
+
+
+def _normalize_path_key(path: Path) -> str:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        resolved = path.expanduser().absolute()
+    text = str(resolved)
+    return text.lower() if is_windows_platform() else text
+
+
+def detect_workspace_root(cwd: Path | None = None) -> Path:
+    base = (cwd or Path.cwd()).expanduser()
+    try:
+        top = _run_utf8(["git", "-C", str(base), "rev-parse", "--show-toplevel"])
+        if top.returncode == 0 and top.stdout.strip():
+            return Path(top.stdout.strip()).resolve()
+    except OSError:
+        pass
+    try:
+        return base.resolve()
+    except OSError:
+        return base.absolute()
+
+
+def resolve_binding_scope(
+    scope: str | None = None,
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | os._Environ[str] | None = None,
+) -> tuple[str, str, str]:
+    """Resolve binding isolation scope into (scope_kind, scope_id, filename).
+
+    Prevents concurrent conversations or workspaces from overwriting each other's bindings:
+    - Explicit `--scope` / `CODEX_BRIDGE_SCOPE`:
+        * `global` -> `global.json`
+        * `conversation` -> `conv_<sha256[:16]>.json` (requires ANTIGRAVITY_CONVERSATION_ID)
+        * `workspace` -> `ws_<sha256[:16]>.json` (keyed by git top-level or cwd)
+        * `<custom>` -> `custom_<sanitized>_<sha256[:8]>.json`
+    - Default (`auto` / omitted):
+        * Uses `conversation` scope when `ANTIGRAVITY_CONVERSATION_ID` is present.
+        * Falls back to `workspace` scope (git root / cwd) when running outside Antigravity.
+    """
+    env_map = os.environ if env is None else env
+    raw_scope = (scope or env_map.get("CODEX_BRIDGE_SCOPE") or "auto").strip()
+    if not raw_scope:
+        raw_scope = "auto"
+
+    conv_id = (env_map.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+
+    if raw_scope == "auto":
+        if conv_id:
+            digest = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:16]
+            return "conversation", conv_id, f"conv_{digest}.json"
+        ws_root = detect_workspace_root(cwd)
+        ws_key = _normalize_path_key(ws_root)
+        digest = hashlib.sha256(ws_key.encode("utf-8")).hexdigest()[:16]
+        return "workspace", str(ws_root), f"ws_{digest}.json"
+
+    if raw_scope == "global":
+        return "global", "global", "global.json"
+
+    if raw_scope == "conversation":
+        if not conv_id:
+            raise BridgeError(
+                "--scope conversation requires ANTIGRAVITY_CONVERSATION_ID to be set. "
+                "Use --scope workspace, --scope <custom-name>, or pass --thread <UUID> explicitly."
+            )
+        digest = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:16]
+        return "conversation", conv_id, f"conv_{digest}.json"
+
+    if raw_scope == "workspace":
+        ws_root = detect_workspace_root(cwd)
+        ws_key = _normalize_path_key(ws_root)
+        digest = hashlib.sha256(ws_key.encode("utf-8")).hexdigest()[:16]
+        return "workspace", str(ws_root), f"ws_{digest}.json"
+
+    digest = hashlib.sha256(raw_scope.encode("utf-8")).hexdigest()[:8]
+    safe = sanitize_key(raw_scope)[:32]
+    return "custom", raw_scope, f"custom_{safe}_{digest}.json"
+
+
+def binding_path(
+    state_dir: Path,
+    *,
+    scope: str | None = None,
+    cwd: Path | None = None,
+    env: dict[str, str] | os._Environ[str] | None = None,
+) -> Path:
+    _, _, filename = resolve_binding_scope(scope, cwd=cwd, env=env)
+    return state_dir / "bindings" / filename
+
+
+def _read_binding_file(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _binding_matches_workspace(data: dict, cwd: Path | None = None) -> bool:
+    bound_cwd = data.get("cwd")
+    if not isinstance(bound_cwd, str) or not bound_cwd.strip():
+        return False
+    ws_root = detect_workspace_root(cwd)
+    bound_root = detect_workspace_root(Path(bound_cwd))
+    return _normalize_path_key(ws_root) == _normalize_path_key(bound_root)
+
+
+def load_binding(
+    state_dir: Path,
+    *,
+    scope: str | None = None,
+    cwd: Path | None = None,
+    env: dict[str, str] | os._Environ[str] | None = None,
+) -> dict | None:
+    env_map = os.environ if env is None else env
+    raw_scope = (scope or env_map.get("CODEX_BRIDGE_SCOPE") or "auto").strip() or "auto"
+
+    primary = binding_path(state_dir, scope=raw_scope, cwd=cwd, env=env_map)
+    data = _read_binding_file(primary)
+    if data is not None:
+        return data
+
+    # Explicit global scope also checks legacy state_dir/binding.json for backwards compatibility.
+    if raw_scope == "global":
+        return _read_binding_file(legacy_binding_path(state_dir))
+
+    # In auto mode inside a conversation that hasn't bound yet, allow falling back ONLY to the
+    # same workspace's binding (or a legacy binding.json whose cwd matches the current workspace).
+    if raw_scope == "auto":
+        scope_kind, _, _ = resolve_binding_scope("auto", cwd=cwd, env=env_map)
+        if scope_kind == "conversation":
+            ws_file = binding_path(state_dir, scope="workspace", cwd=cwd, env=env_map)
+            ws_data = _read_binding_file(ws_file)
+            if ws_data is not None:
+                return ws_data
+        legacy = _read_binding_file(legacy_binding_path(state_dir))
+        if legacy is not None and _binding_matches_workspace(legacy, cwd=cwd):
+            return legacy
+
+    return None
+
+
+def list_all_bindings(state_dir: Path) -> list[dict]:
+    """Return all active scoped bindings (plus legacy binding.json if present)."""
+    entries: list[dict] = []
+    bdir = state_dir / "bindings"
+    if bdir.is_dir():
+        for path in sorted(bdir.glob("*.json")):
+            data = _read_binding_file(path)
+            if data is not None:
+                item = dict(data)
+                item.setdefault("binding_file", str(path))
+                entries.append(item)
+    legacy_path = legacy_binding_path(state_dir)
+    legacy = _read_binding_file(legacy_path)
+    if legacy is not None:
+        item = dict(legacy)
+        item.setdefault("scope_kind", "legacy_global")
+        item.setdefault("binding_file", str(legacy_path))
+        entries.append(item)
+    return entries
+
+
+def load_all_bound_thread_ids(state_dir: Path) -> set[str]:
+    ids: set[str] = set()
+    for item in list_all_bindings(state_dir):
+        tid = item.get("thread_id")
+        if isinstance(tid, str) and tid.strip():
+            ids.add(tid.strip())
+    return ids
 
 
 def inbox_dir_for_thread(thread_id: str, state_dir: Path) -> Path:
@@ -326,17 +506,6 @@ def append_history(state_dir: Path, thread_id: str, record: dict) -> None:
         pass
 
 
-def load_binding(state_dir: Path) -> dict | None:
-    path = binding_path(state_dir)
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
 def _atomic_write_bytes(tmp_path: Path, dst_path: Path, raw: bytes) -> None:
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -347,11 +516,23 @@ def _atomic_write_bytes(tmp_path: Path, dst_path: Path, raw: bytes) -> None:
     os.replace(str(tmp_path), str(dst_path))
 
 
-def save_binding(state_dir: Path, data: dict) -> Path:
+def save_binding(
+    state_dir: Path,
+    data: dict,
+    *,
+    scope: str | None = None,
+    cwd: Path | None = None,
+    env: dict[str, str] | os._Environ[str] | None = None,
+) -> Path:
     ensure_private_dir(state_dir)
+    bindings_dir(state_dir)
+    scope_kind, scope_id, filename = resolve_binding_scope(scope, cwd=cwd, env=env)
+    payload = dict(data)
+    payload["scope_kind"] = scope_kind
+    payload["scope_id"] = scope_id
+    target = state_dir / "bindings" / filename
     tmp = staging_dir(state_dir) / f".binding-{uuid.uuid4().hex}.json"
-    target = binding_path(state_dir)
-    raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     _atomic_write_bytes(tmp, target, raw)
     return target
 
@@ -446,18 +627,24 @@ def resolve_thread_id(
     *,
     codex_home: Path = DEFAULT_CODEX_HOME,
     state_dir: Path = DEFAULT_STATE_DIR,
+    scope: str | None = None,
+    cwd: Path | None = None,
+    env: dict[str, str] | os._Environ[str] | None = None,
 ) -> tuple[str, str | None]:
-    """Resolve explicit --thread, CODEX_BRIDGE_THREAD_ID env, or bound thread to (uuid, name)."""
+    """Resolve explicit --thread, CODEX_BRIDGE_THREAD_ID env, or scoped binding to (uuid, name)."""
+    env_map = os.environ if env is None else env
     ref = (thread_ref or "").strip()
     if not ref:
-        ref = os.environ.get("CODEX_BRIDGE_THREAD_ID", "").strip()
+        ref = env_map.get("CODEX_BRIDGE_THREAD_ID", "").strip()
     if not ref:
-        bound = load_binding(state_dir)
+        bound = load_binding(state_dir, scope=scope, cwd=cwd, env=env_map)
         if bound and isinstance(bound.get("thread_id"), str) and bound["thread_id"].strip():
             return bound["thread_id"].strip(), bound.get("thread_name")
+        scope_kind, scope_id, _ = resolve_binding_scope(scope, cwd=cwd, env=env_map)
         raise BridgeError(
-            "No --thread provided and no thread is bound yet. "
-            "Run `codex_bridge.py bind --thread <UUID>` or pass --thread <UUID>."
+            f"No --thread provided and no thread is bound for scope {scope_kind}:{scope_id}. "
+            "Pass --thread <UUID> explicitly (recommended for concurrent sessions) or run "
+            "`codex_bridge.py bind --thread <UUID>`."
         )
 
     sessions = load_session_index(codex_home)
@@ -465,7 +652,7 @@ def resolve_thread_id(
         for entry in sessions:
             if entry.get("id") == ref:
                 return ref, entry.get("thread_name")
-        bound = load_binding(state_dir)
+        bound = load_binding(state_dir, scope=scope, cwd=cwd, env=env_map)
         if bound and bound.get("thread_id") == ref:
             return ref, bound.get("thread_name")
         return ref, None
@@ -1212,15 +1399,26 @@ def format_event_output(event: dict, as_json: bool) -> str:
 def cmd_bind(args: argparse.Namespace) -> int:
     codex_home = Path(args.codex_home).expanduser()
     state_dir = Path(args.state_dir).expanduser()
-    thread_id, _ = resolve_thread_id(args.thread, codex_home=codex_home, state_dir=state_dir)
+    scope = getattr(args, "scope", None)
+    thread_id, _ = resolve_thread_id(
+        args.thread, codex_home=codex_home, state_dir=state_dir, scope=scope
+    )
     meta = inspect_codex_thread(thread_id, codex_home)
     meta["bound_at"] = utc_now_iso()
     inbox_dir_for_thread(thread_id, state_dir)
-    saved = save_binding(state_dir, meta)
+    saved = save_binding(state_dir, meta, scope=scope)
+    saved_data = _read_binding_file(saved) or meta
     if args.json:
-        print(json.dumps({"ok": True, "binding_file": str(saved), "binding": meta}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {"ok": True, "binding_file": str(saved), "binding": saved_data},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
         print(f"Bound Codex Desktop thread: {thread_id}")
+        print(f"  Scope:   {saved_data.get('scope_kind')} ({saved_data.get('scope_id')})")
         print(f"  Name:    {meta.get('thread_name') or '(unnamed)'}")
         print(f"  CWD:     {meta.get('cwd') or '(unknown)'}")
         print(f"  Model:   {meta.get('model') or '(unknown)'}")
@@ -1230,16 +1428,61 @@ def cmd_bind(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_unbind(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser()
+    scope = getattr(args, "scope", None)
+    removed: list[str] = []
+    if args.all:
+        bdir = state_dir / "bindings"
+        if bdir.is_dir():
+            for path in sorted(bdir.glob("*.json")):
+                try:
+                    path.unlink()
+                    removed.append(str(path))
+                except OSError:
+                    pass
+        legacy = legacy_binding_path(state_dir)
+        if legacy.is_file():
+            try:
+                legacy.unlink()
+                removed.append(str(legacy))
+            except OSError:
+                pass
+    else:
+        target = binding_path(state_dir, scope=scope)
+        if target.is_file():
+            target.unlink()
+            removed.append(str(target))
+        elif (scope or "").strip() == "global" and legacy_binding_path(state_dir).is_file():
+            legacy_binding_path(state_dir).unlink()
+            removed.append(str(legacy_binding_path(state_dir)))
+
+    if args.json:
+        print(json.dumps({"ok": True, "removed": removed}, ensure_ascii=False, indent=2))
+    else:
+        if removed:
+            print("Removed bindings:")
+            for p in removed:
+                print(f"  {p}")
+        else:
+            print("No matching binding found to remove.")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     codex_home = Path(args.codex_home).expanduser()
     state_dir = Path(args.state_dir).expanduser()
-    bound = load_binding(state_dir)
+    scope = getattr(args, "scope", None)
+    scope_kind, scope_id, _ = resolve_binding_scope(scope)
+    bound = load_binding(state_dir, scope=scope)
     thread_ref = args.thread or (bound.get("thread_id") if bound else None)
 
     result: dict[str, object] = {
         "platform": sys.platform,
         "state_dir": str(state_dir),
-        "binding_file": str(binding_path(state_dir)),
+        "scope_kind": scope_kind,
+        "scope_id": scope_id,
+        "binding_file": str(binding_path(state_dir, scope=scope)),
         "bound": bool(bound),
         "thread": None,
         "unread_inbox_count": 0,
@@ -1247,13 +1490,34 @@ def cmd_status(args: argparse.Namespace) -> int:
     }
 
     if thread_ref:
-        tid, _ = resolve_thread_id(thread_ref, codex_home=codex_home, state_dir=state_dir)
+        tid, _ = resolve_thread_id(
+            thread_ref, codex_home=codex_home, state_dir=state_dir, scope=scope
+        )
         meta = inspect_codex_thread(tid, codex_home)
         inbox = inbox_dir_for_thread(tid, state_dir)
         unread = list_inbox_files(inbox)
         result["thread"] = meta
         result["unread_inbox_count"] = len(unread)
         result["inbox_dir"] = str(inbox)
+
+    if getattr(args, "all", False):
+        all_items = []
+        for entry in list_all_bindings(state_dir):
+            tid = str(entry.get("thread_id") or "")
+            unread_cnt = len(list_inbox_files(state_dir / "inbox" / sanitize_key(tid))) if tid else 0
+            all_items.append(
+                {
+                    "scope_kind": entry.get("scope_kind"),
+                    "scope_id": entry.get("scope_id"),
+                    "thread_id": tid,
+                    "thread_name": entry.get("thread_name"),
+                    "cwd": entry.get("cwd"),
+                    "bound_at": entry.get("bound_at"),
+                    "unread_inbox_count": unread_cnt,
+                    "binding_file": entry.get("binding_file"),
+                }
+            )
+        result["all_bindings"] = all_items
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -1285,8 +1549,12 @@ def cmd_threads(args: argparse.Namespace) -> int:
 def cmd_send(args: argparse.Namespace) -> int:
     codex_home = Path(args.codex_home).expanduser()
     state_dir = Path(args.state_dir).expanduser()
+    scope = getattr(args, "scope", None)
     codex_bin = find_codex_binary(args.codex_bin)
-    thread_id, thread_name = resolve_thread_id(args.thread, codex_home=codex_home, state_dir=state_dir)
+    snapshot_cwd = Path(args.cd).expanduser() if args.cd else Path.cwd()
+    thread_id, thread_name = resolve_thread_id(
+        args.thread, codex_home=codex_home, state_dir=state_dir, scope=scope, cwd=snapshot_cwd
+    )
     body = read_text_arg(args.message, args.message_file, "message")
     msg_id = args.msg_id or generate_msg_id()
 
@@ -1303,7 +1571,6 @@ def cmd_send(args: argparse.Namespace) -> int:
     inbox = inbox_dir_for_thread(thread_id, state_dir)
     dispatch_ns = time.time_ns()
 
-    snapshot_cwd = Path(args.cd).expanduser() if args.cd else Path.cwd()
     take_snapshot = (not args.no_git_snapshot) and (args.phase in ("task", "review", "optimize"))
     git_before = capture_git_snapshot(snapshot_cwd) if take_snapshot else None
 
@@ -1412,7 +1679,10 @@ def cmd_recv(args: argparse.Namespace) -> int:
     """Consume unread pushed messages or block in OS kernel watcher until one arrives."""
     codex_home = Path(args.codex_home).expanduser()
     state_dir = Path(args.state_dir).expanduser()
-    thread_id, _ = resolve_thread_id(args.thread, codex_home=codex_home, state_dir=state_dir)
+    scope = getattr(args, "scope", None)
+    thread_id, _ = resolve_thread_id(
+        args.thread, codex_home=codex_home, state_dir=state_dir, scope=scope
+    )
     inbox = inbox_dir_for_thread(thread_id, state_dir)
 
     if args.drain:
@@ -1478,7 +1748,10 @@ def cmd_recv(args: argparse.Namespace) -> int:
 def cmd_reply(args: argparse.Namespace) -> int:
     codex_home = Path(args.codex_home).expanduser()
     state_dir = Path(args.state_dir).expanduser()
-    thread_id, _ = resolve_thread_id(args.thread, codex_home=codex_home, state_dir=state_dir)
+    scope = getattr(args, "scope", None)
+    thread_id, _ = resolve_thread_id(
+        args.thread, codex_home=codex_home, state_dir=state_dir, scope=scope
+    )
     summary = read_text_arg(args.summary, args.summary_file, "summary")
 
     files: list[str] = []
@@ -1536,15 +1809,14 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
             print("{}")
             return 0
 
+        bound_ids = load_all_bound_thread_ids(state_dir)
         if args.only_bound:
-            bound = load_binding(state_dir)
-            if not bound or bound.get("thread_id") != session_id:
+            if session_id not in bound_ids:
                 print("{}")
                 return 0
         else:
             candidate_inbox = state_dir / "inbox" / sanitize_key(session_id)
-            bound = load_binding(state_dir)
-            if not candidate_inbox.is_dir() and (not bound or bound.get("thread_id") != session_id):
+            if not candidate_inbox.is_dir() and session_id not in bound_ids:
                 print("{}")
                 return 0
 
@@ -1743,8 +2015,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         checks["codex_cli"] = {"ok": False, "error": str(exc)}
 
     # 2. session_index.jsonl & bound thread
+    scope = getattr(args, "scope", None)
+    scope_kind, scope_id, _ = resolve_binding_scope(scope)
     sessions = load_session_index(codex_home)
-    bound = load_binding(state_dir)
+    bound = load_binding(state_dir, scope=scope)
     bound_info = inspect_codex_thread(bound["thread_id"], codex_home) if (bound and bound.get("thread_id")) else None
     checks["session_index"] = {
         "ok": (codex_home / "session_index.jsonl").is_file(),
@@ -1753,6 +2027,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     }
     checks["bound_thread"] = {
         "bound": bool(bound_info),
+        "scope_kind": scope_kind,
+        "scope_id": scope_id,
+        "total_bound_scopes": len(list_all_bindings(state_dir)),
         "thread_id": bound_info.get("thread_id") if bound_info else None,
         "thread_name": bound_info.get("thread_name") if bound_info else None,
         "cwd": bound_info.get("cwd") if bound_info else None,
@@ -1863,18 +2140,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to codex binary (auto-detected from Codex Desktop / PATH if omitted)",
     )
+    parser.add_argument(
+        "--scope",
+        default=None,
+        help=(
+            "Binding isolation scope: auto (default: per Antigravity conversation, else per git workspace), "
+            "conversation, workspace, global, or a custom scope name (env: CODEX_BRIDGE_SCOPE)"
+        ),
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
     # bind
-    p_bind = sub.add_parser("bind", help="Bind default Codex Desktop thread-id (makes --thread optional)")
+    p_bind = sub.add_parser("bind", help="Bind default Codex Desktop thread-id for the current scope")
     p_bind.add_argument("--thread", required=True, help="Target Codex Desktop session UUID or exact name")
     p_bind.add_argument("--json", action="store_true", help="Output JSON")
     p_bind.set_defaults(func=cmd_bind)
 
+    # unbind
+    p_unbind = sub.add_parser("unbind", help="Remove the binding for the current scope (or --all)")
+    p_unbind.add_argument("--all", action="store_true", help="Remove all scoped and legacy bindings")
+    p_unbind.add_argument("--json", action="store_true", help="Output JSON")
+    p_unbind.set_defaults(func=cmd_unbind)
+
     # status
     p_status = sub.add_parser("status", help="Show bound Codex Desktop thread, live lock, and inbox status")
     p_status.add_argument("--thread", default=None, help="Optional thread override")
+    p_status.add_argument("--all", action="store_true", help="Include all active scoped bindings")
     p_status.add_argument("--json", action="store_true", help="Output JSON")
     p_status.set_defaults(func=cmd_status)
 

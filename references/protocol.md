@@ -23,7 +23,7 @@ Default `<STATE_DIR>` (override via `--state-dir <path>` or `CODEX_BRIDGE_STATE_
 - **Windows**: `%TEMP%\codex-bridge` (e.g. `C:\Users\<user>\AppData\Local\Temp\codex-bridge`)
 
 Layout:
-- `binding.json` — Default bound Codex Desktop `thread_id` and inspected metadata (`cwd`, `model`, `sandbox_policy`).
+- `bindings/` — Scoped binding files isolated per Antigravity conversation (`conv_<hash>.json`), per git workspace (`ws_<hash>.json`), per custom `--scope` (`custom_<name>_<hash>.json`), or explicit `global.json`. Prevents concurrent sessions/workspaces from overwriting each other (legacy top-level `binding.json` is never reused across mismatched workspaces).
 - `inbox/<thread_id>/*.json` — Unread pushed messages waiting for Gemini.
 - `processed/<thread_id>/*.json` — Archived consumed messages.
 - `replied/<thread_id>/<msg_id>` — Deduplication markers preventing `Stop` Hook from duplicating an already-delivered terminal `reply`.
@@ -32,10 +32,13 @@ Layout:
 
 ## Full CLI Subcommands
 
+Global options (before subcommand): `--state-dir`, `--codex-home`, `--codex-bin`, `--scope <auto|conversation|workspace|global|custom-name>`.
+
 | Subcommand | Purpose | Key Options |
 | --- | --- | --- |
-| `bind` | Bind default Codex Desktop thread | `--thread <UUID\|name>`, `--json` |
-| `status` | Inspect bound thread, live writer lock, unread count, hook state | `--thread`, `--json` |
+| `bind` | Bind default Codex Desktop thread for the current scope | `--thread <UUID\|name>`, `--json` |
+| `unbind` | Remove the current scope's binding (or all bindings) | `--all`, `--json` |
+| `status` | Inspect bound thread, live writer lock, unread count, hook state | `--thread`, `--all`, `--json` |
 | `threads` | List recent sessions from `~/.codex/session_index.jsonl` (`%USERPROFILE%\.codex\session_index.jsonl`) | `--limit N`, `--filter STR`, `--json` |
 | `send` | Queue task/review/optimize/accept message and wait via OS kernel watcher | `--phase {task,review,optimize,accept,raw}`, `--message` / `--message-file`, `--no-wait`, `--no-resume`, `--no-git-snapshot`, `--cd`, `--wait-mode {auto,reply-only,stop-only}`, `--timeout SEC`, `--json` |
 | `recv` (`listen`) | Consume unread inbox message or wait via OS kernel watcher | `--msg-id`, `--drain`, `--continuous`, `--timeout SEC`, `--json` |

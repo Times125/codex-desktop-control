@@ -26,6 +26,9 @@ Use this skill to command a live **Codex Desktop** session from Gemini via `code
    - `send`, `bind`, `status`, `threads`, `doctor`, and `install-hook` access `~/.codex` (`%USERPROFILE%\.codex` on Windows) and `codex queue`; run them with `BypassSandbox: true`.
    - Codex executes `reply` inside its `workspace-write` (`network_access: false`) sandbox via atomic file rename inside the local temp dir (`/tmp/codex-bridge` on macOS/Linux, `%TEMP%\codex-bridge` on Windows) — zero network syscalls and zero approval popups.
    - Use `python3` on macOS/Linux and `python` on Windows (`py -3` if needed).
+4. **Concurrency & Multi-Session Safety**:
+   - Bindings are isolated under `<STATE_DIR>/bindings/` per Antigravity conversation (`ANTIGRAVITY_CONVERSATION_ID`, or per git workspace outside Antigravity) — concurrent conversations and repositories never overwrite each other.
+   - Once you know the target `<THREAD_UUID>`, **always pass `--thread <THREAD_UUID>` explicitly** on `send`, `recv`, and `status` as defense-in-depth.
 
 ## Script Location
 
@@ -67,6 +70,7 @@ Formulate a clear, unambiguous specification (goal, target files/boundaries, con
 
 ```bash
 <PYTHON> "<SKILL_DIR>/scripts/codex_bridge.py" send \
+  --thread <THREAD_UUID> \
   --phase task \
   --timeout 1800 \
   --message "<concrete task specification for Codex>"
@@ -91,6 +95,7 @@ When woken up by Codex's push reply:
 - **Defects or missing tests found** → send actionable fix list (`--phase review`) and wait passively:
   ```bash
   <PYTHON> "<SKILL_DIR>/scripts/codex_bridge.py" send \
+    --thread <THREAD_UUID> \
     --phase review \
     --timeout 1800 \
     --message "<specific issues with file paths, line numbers, and expected fixes>"
@@ -98,6 +103,7 @@ When woken up by Codex's push reply:
 - **Correct, but worth optimizing** → send targeted optimization instructions (`--phase optimize`) and wait passively:
   ```bash
   <PYTHON> "<SKILL_DIR>/scripts/codex_bridge.py" send \
+    --thread <THREAD_UUID> \
     --phase optimize \
     --timeout 1800 \
     --message "<specific performance/readability/architecture improvements>"
@@ -105,6 +111,7 @@ When woken up by Codex's push reply:
 - **All acceptance criteria verified** → send non-blocking sign-off (`--phase accept --no-wait`):
   ```bash
   <PYTHON> "<SKILL_DIR>/scripts/codex_bridge.py" send \
+    --thread <THREAD_UUID> \
     --phase accept \
     --no-wait \
     --message "<acceptance confirmation summary>"
@@ -115,11 +122,11 @@ When woken up by Codex's push reply:
 
 - **Timed out before Codex finished?** Do **not** re-queue blindly. Because the inbox is persistent, retrieve pending/upcoming replies with zero polling:
   ```bash
-  <PYTHON> "<SKILL_DIR>/scripts/codex_bridge.py" recv --msg-id <MSG_ID> --timeout 1800
+  <PYTHON> "<SKILL_DIR>/scripts/codex_bridge.py" recv --thread <THREAD_UUID> --msg-id <MSG_ID> --timeout 1800
   ```
   Or drain already-arrived unread messages without blocking:
   ```bash
-  <PYTHON> "<SKILL_DIR>/scripts/codex_bridge.py" recv --drain
+  <PYTHON> "<SKILL_DIR>/scripts/codex_bridge.py" recv --thread <THREAD_UUID> --drain
   ```
 - **Environment health check**:
   ```bash

@@ -32,7 +32,9 @@
 - **自动附带真实 Git 审查快照（Review Snapshot）**：
   - 派发前记录基线 `HEAD` 与 `git status`，收到回推瞬间自动计算 `Status-Delta-Files` 与 `git diff --stat`，防止口头汇报与真实改动不一致；所有子进程与终端流强制 UTF-8，避免 Windows GBK 乱码报错。
 - **可选 `Stop` Hook 自动兜底 + 去重**：
-  - 支持 `install-hook --only-bound` 仅对绑定会话启用 Codex Desktop `Stop` Hook，自动适配 macOS/Linux 与 Windows 命令引号格式，并自动去重已通过 `reply` 回推的消息、过滤队列中前一轮旧 turn 的干扰。
+  - 支持 `install-hook --only-bound` 仅对所有已绑定会话启用 Codex Desktop `Stop` Hook，自动适配 macOS/Linux 与 Windows 命令引号格式，并自动去重已通过 `reply` 回推的消息、过滤队列中前一轮旧 turn 的干扰。
+- **多会话 / 多仓库并发安全隔离**：
+  - 绑定状态按作用域独立存放在 `<STATE_DIR>/bindings/` 下（在 Antigravity 内默认按 `ANTIGRAVITY_CONVERSATION_ID` 逐对话隔离，命令行下默认按 Git 仓库根目录隔离，也支持 `--scope <name>`），多个并行对话/仓库互不覆盖；并支持 `status --all` 查看全部并发绑定与 `unbind` 清理。
 
 ### 通信架构
 
@@ -191,7 +193,9 @@ codex-desktop-control/
 - **Automatic Ground-Truth Git Review Snapshot & UTF-8 Safety**:
   - Captures baseline `HEAD` and `git status` before dispatch, then attaches `Status-Delta-Files` and `git diff --stat` upon receiving Codex's reply. Forces UTF-8 on stdio and subprocess pipes to avoid Windows GBK/CP936 decoding errors.
 - **Optional Scoped `Stop` Hook Fallback + Deduplication**:
-  - `install-hook --only-bound` optionally registers a fail-open Codex Desktop `Stop` hook scoped exclusively to the bound thread with platform-appropriate quoting, automatic deduplication against `reply`, and queued-turn race filtering.
+  - `install-hook --only-bound` optionally registers a fail-open Codex Desktop `Stop` hook for all actively bound sessions with platform-appropriate quoting, automatic deduplication against `reply`, and queued-turn race filtering.
+- **Multi-Session & Multi-Workspace Concurrency Isolation**:
+  - Bindings are stored in isolated scope files under `<STATE_DIR>/bindings/` (automatically scoped per `ANTIGRAVITY_CONVERSATION_ID` inside Antigravity, per Git workspace root in standalone terminals, or via `--scope <name>`), eliminating cross-session overwrites; inspect or clear with `status --all` and `unbind`.
 
 ### Architecture
 

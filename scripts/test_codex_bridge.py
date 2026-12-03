@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BRIDGE_SCRIPT = SCRIPT_DIR / "codex_bridge.py"
@@ -184,6 +184,8 @@ class CodexBridgeTests(unittest.TestCase):
                         str(self.state_dir),
                         "--codex-home",
                         str(self.codex_home),
+                        "--scope",
+                        "test-send-scope",
                         "bind",
                         "--thread",
                         self.thread_uuid,
@@ -239,6 +241,8 @@ print("queued ok")
                     str(self.codex_home),
                     "--codex-bin",
                     str(fake_codex),
+                    "--scope",
+                    "test-send-scope",
                     "send",
                     "--cd",
                     str(repo),
@@ -625,6 +629,174 @@ print("queued ok")
         )
         k32.FindNextChangeNotification.assert_called_once_with(42)
         k32.FindCloseChangeNotification.assert_called_once_with(42)
+
+    def test_concurrent_conversations_isolated_in_same_workspace(self):
+        t_a = self.thread_uuid
+        t_b = "33333333-3333-4333-8333-333333333333"
+        env_a = {"ANTIGRAVITY_CONVERSATION_ID": "conv-aaaa-1111"}
+        env_b = {"ANTIGRAVITY_CONVERSATION_ID": "conv-bbbb-2222"}
+        env_c = {"ANTIGRAVITY_CONVERSATION_ID": "conv-cccc-3333"}
+
+        bridge.save_binding(self.state_dir, {"thread_id": t_a, "cwd": str(self.root)}, env=env_a)
+        bridge.save_binding(self.state_dir, {"thread_id": t_b, "cwd": str(self.root)}, env=env_b)
+
+        # Neither overwrote the other
+        tid_a, _ = bridge.resolve_thread_id(
+            None, codex_home=self.codex_home, state_dir=self.state_dir, cwd=self.root, env=env_a
+        )
+        tid_b, _ = bridge.resolve_thread_id(
+            None, codex_home=self.codex_home, state_dir=self.state_dir, cwd=self.root, env=env_b
+        )
+        self.assertEqual(tid_a, t_a)
+        self.assertEqual(tid_b, t_b)
+
+        # Unbound conversation C in the same workspace must NOT silently hijack A or B
+        with self.assertRaises(bridge.BridgeError):
+            bridge.resolve_thread_id(
+                None, codex_home=self.codex_home, state_dir=self.state_dir, cwd=self.root, env=env_c
+            )
+
+        # Legacy global binding.json was never created
+        self.assertFalse(bridge.legacy_binding_path(self.state_dir).exists())
+
+    def test_concurrent_workspaces_and_legacy_cross_repo_guard(self):
+        repo_a = self.root / "repo_a"
+        repo_b = self.root / "repo_b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        t_a = self.thread_uuid
+        t_b = "33333333-3333-4333-8333-333333333333"
+
+        # Outside Antigravity (empty env), bindings isolate per workspace
+        bridge.save_binding(self.state_dir, {"thread_id": t_a, "cwd": str(repo_a)}, cwd=repo_a, env={})
+        bridge.save_binding(self.state_dir, {"thread_id": t_b, "cwd": str(repo_b)}, cwd=repo_b, env={})
+
+        self.assertEqual(
+            bridge.resolve_thread_id(None, codex_home=self.codex_home, state_dir=self.state_dir, cwd=repo_a, env={})[0],
+            t_a,
+        )
+        self.assertEqual(
+            bridge.resolve_thread_id(None, codex_home=self.codex_home, state_dir=self.state_dir, cwd=repo_b, env={})[0],
+            t_b,
+        )
+
+        # Legacy global binding.json belonging to repo_a must NOT hijack an unbound repo_c
+        repo_c = self.root / "repo_c"
+        repo_c.mkdir()
+        legacy_dir = self.root / "legacy_state"
+        legacy_dir.mkdir()
+        bridge.legacy_binding_path(legacy_dir).write_text(
+            json.dumps({"thread_id": t_a, "cwd": str(repo_a)}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            bridge.resolve_thread_id(None, codex_home=self.codex_home, state_dir=legacy_dir, cwd=repo_a, env={})[0],
+            t_a,
+        )
+        with self.assertRaises(bridge.BridgeError):
+            bridge.resolve_thread_id(None, codex_home=self.codex_home, state_dir=legacy_dir, cwd=repo_c, env={})
+
+    def test_hook_stop_only_bound_supports_multiple_concurrent_bound_threads(self):
+        t_a = self.thread_uuid
+        t_b = "22222222-2222-4222-8222-222222222222"
+        t_unbound = "33333333-3333-4333-8333-333333333333"
+
+        bridge.save_binding(self.state_dir, {"thread_id": t_a}, env={"ANTIGRAVITY_CONVERSATION_ID": "conv-a"})
+        bridge.save_binding(self.state_dir, {"thread_id": t_b}, env={"ANTIGRAVITY_CONVERSATION_ID": "conv-b"})
+
+        for tid in (t_a, t_b, t_unbound):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BRIDGE_SCRIPT),
+                    "--state-dir",
+                    str(self.state_dir),
+                    "hook-stop",
+                    "--only-bound",
+                ],
+                input=json.dumps({"session_id": tid, "last_assistant_message": f"done {tid}"}),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(proc.stdout.strip(), "{}")
+
+        self.assertEqual(len(bridge.list_inbox_files(bridge.inbox_dir_for_thread(t_a, self.state_dir))), 1)
+        self.assertEqual(len(bridge.list_inbox_files(bridge.inbox_dir_for_thread(t_b, self.state_dir))), 1)
+        self.assertFalse((self.state_dir / "inbox" / t_unbound).exists())
+
+    def test_status_all_and_unbind(self):
+        t_a = self.thread_uuid
+        t_b = "22222222-2222-4222-8222-222222222222"
+        bridge.save_binding(self.state_dir, {"thread_id": t_a}, scope="alpha")
+        bridge.save_binding(self.state_dir, {"thread_id": t_b}, scope="beta")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = bridge.main(
+                [
+                    "--state-dir",
+                    str(self.state_dir),
+                    "--codex-home",
+                    str(self.codex_home),
+                    "--scope",
+                    "alpha",
+                    "status",
+                    "--all",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        status = json.loads(out.getvalue())
+        self.assertEqual(status["scope_kind"], "custom")
+        self.assertEqual(status["scope_id"], "alpha")
+        self.assertEqual(len(status["all_bindings"]), 2)
+
+        # Unbind alpha only -> beta remains intact
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                bridge.main(["--state-dir", str(self.state_dir), "--scope", "alpha", "unbind"]),
+                0,
+            )
+        self.assertIsNone(bridge.load_binding(self.state_dir, scope="alpha"))
+        self.assertEqual(bridge.load_binding(self.state_dir, scope="beta")["thread_id"], t_b)
+
+    def test_concurrent_waiters_on_same_thread_separate_by_msg_id(self):
+        bridge.inbox_dir_for_thread(self.thread_uuid, self.state_dir)
+        results: dict[str, dict | None] = {}
+        errors: list[BaseException] = []
+
+        def run_waiter(mid: str):
+            try:
+                results[mid] = bridge.wait_for_inbox_message(
+                    state_dir=self.state_dir,
+                    thread_id=self.thread_uuid,
+                    expected_msg_id=mid,
+                    timeout=5.0,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        w1 = threading.Thread(target=run_waiter, args=("msg_c1",), daemon=True)
+        w2 = threading.Thread(target=run_waiter, args=("msg_c2",), daemon=True)
+        w1.start()
+        w2.start()
+
+        bridge.deliver_inbox_message(
+            self.state_dir,
+            self.thread_uuid,
+            {"source": "reply", "thread_id": self.thread_uuid, "msg_id": "msg_c2", "status": "done", "summary": "r2"},
+        )
+        bridge.deliver_inbox_message(
+            self.state_dir,
+            self.thread_uuid,
+            {"source": "reply", "thread_id": self.thread_uuid, "msg_id": "msg_c1", "status": "done", "summary": "r1"},
+        )
+        w1.join(timeout=5.0)
+        w2.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(results["msg_c1"]["summary"], "r1")
+        self.assertEqual(results["msg_c2"]["summary"], "r2")
 
 
 if __name__ == "__main__":
