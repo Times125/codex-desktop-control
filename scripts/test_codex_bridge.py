@@ -6,6 +6,7 @@ import ast
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import MagicMock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BRIDGE_SCRIPT = SCRIPT_DIR / "codex_bridge.py"
@@ -22,7 +24,8 @@ import codex_bridge as bridge  # noqa: E402
 
 class CodexBridgeTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="cbv2_", dir="/tmp")
+        tmp_base = None if os.name == "nt" else "/tmp"
+        self.temp = tempfile.TemporaryDirectory(prefix="cbv2_", dir=tmp_base)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.codex_home = self.root / "codex"
@@ -93,6 +96,10 @@ class CodexBridgeTests(unittest.TestCase):
     def _make_fake_codex(self, body: str) -> Path:
         script = self.root / "fake_codex.py"
         script.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        if os.name == "nt":
+            shim = self.root / "fake_codex.cmd"
+            shim.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+            return shim
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
         return script
 
@@ -515,6 +522,109 @@ print("queued ok")
         after_uninstall = json.loads(hooks_file.read_text(encoding="utf-8"))
         self.assertEqual(len(after_uninstall["hooks"]["Stop"]), 1)
         self.assertEqual(after_uninstall["hooks"]["Stop"][0]["hooks"][0]["command"], "/bin/echo keep-me")
+
+    def test_default_state_dir_platform_aware(self):
+        self.assertEqual(bridge.default_state_dir(is_windows=False, env={}), Path("/tmp/codex-bridge"))
+        win_dir = bridge.default_state_dir(is_windows=True, env={})
+        self.assertEqual(win_dir.name, "codex-bridge")
+        self.assertEqual(win_dir.parent, Path(tempfile.gettempdir()))
+        custom = bridge.default_state_dir(is_windows=True, env={"CODEX_BRIDGE_STATE_DIR": "/custom/bridge"})
+        self.assertEqual(custom, Path("/custom/bridge"))
+
+    def test_windows_quoting_and_dispatch_envelope(self):
+        quoted = bridge.quote_cli_arg(r"C:\Users\demo\My Skills\codex_bridge.py", is_windows=True)
+        self.assertEqual(quoted, r'"C:\Users\demo\My Skills\codex_bridge.py"')
+        posix_quoted = bridge.quote_cli_arg("/tmp/my skills/codex_bridge.py", is_windows=False)
+        self.assertEqual(posix_quoted, "'/tmp/my skills/codex_bridge.py'")
+
+        msg = bridge.format_dispatch_message(
+            body="Add unit tests",
+            thread_id=self.thread_uuid,
+            msg_id="msg_win_1",
+            phase="task",
+            state_dir=bridge.default_state_dir(is_windows=True, env={}),
+            script_path=Path(r"C:\Users\demo\My Skills\codex_bridge.py"),
+            is_windows=True,
+        )
+        self.assertIn("```powershell\n", msg)
+        self.assertIn('python "C:\\Users\\demo\\My Skills\\codex_bridge.py" reply', msg)
+        self.assertNotIn("python3 ", msg)
+
+        hook_cmd = bridge.build_hook_command(
+            Path(r"C:\Users\demo\My Skills\codex_bridge.py"),
+            bridge.default_state_dir(is_windows=True, env={}),
+            only_bound=True,
+            is_windows=True,
+            python_executable=r"C:\Program Files\Python312\python.exe",
+        )
+        self.assertEqual(
+            hook_cmd,
+            r'"C:\Program Files\Python312\python.exe" "C:\Users\demo\My Skills\codex_bridge.py" hook-stop --only-bound',
+        )
+
+    def test_windows_codex_cmd_shim_prefers_node_entrypoint(self):
+        npm_dir = self.root / "npm"
+        js_bin = npm_dir / "node_modules" / "@openai" / "codex" / "bin"
+        js_bin.mkdir(parents=True)
+        codex_cmd = npm_dir / "codex.cmd"
+        codex_cmd.write_text("@echo off\r\n", encoding="utf-8")
+        codex_js = js_bin / "codex.js"
+        codex_js.write_text("// entrypoint\n", encoding="utf-8")
+
+        argv = bridge.build_codex_argv(
+            str(codex_cmd),
+            ["queue", "--thread", self.thread_uuid, "--message", "line1\nline2"],
+            is_windows=True,
+            node_bin=r"C:\Program Files\nodejs\node.exe",
+        )
+        self.assertEqual(
+            argv,
+            [
+                r"C:\Program Files\nodejs\node.exe",
+                str(codex_js),
+                "queue",
+                "--thread",
+                self.thread_uuid,
+                "--message",
+                "line1\nline2",
+            ],
+        )
+
+        # Without sibling JS entrypoint, falls back to cmd.exe /d /c
+        bare_cmd = self.root / "bare.cmd"
+        bare_cmd.write_text("@echo off\r\n", encoding="utf-8")
+        fallback_argv = bridge.build_codex_argv(str(bare_cmd), ["--version"], is_windows=True)
+        self.assertEqual(fallback_argv[1:4], ["/d", "/c", str(bare_cmd)])
+        self.assertEqual(fallback_argv[4], "--version")
+
+    def test_win32_inbox_watcher_kernel_lifecycle_mocked(self):
+        k32 = MagicMock()
+        k32.FindFirstChangeNotificationW.return_value = 42
+        k32.WaitForSingleObject.side_effect = [
+            bridge.WIN32_WAIT_OBJECT_0,
+            bridge.WIN32_WAIT_TIMEOUT,
+        ]
+        k32.FindNextChangeNotification.return_value = 1
+        k32.FindCloseChangeNotification.return_value = 1
+
+        inbox = bridge.inbox_dir_for_thread(self.thread_uuid, self.state_dir)
+        with bridge.Win32InboxWatcher(inbox, kernel32=k32) as watcher:
+            self.assertTrue(watcher.wait(2.5))
+            self.assertFalse(watcher.wait(None))
+
+        k32.FindFirstChangeNotificationW.assert_called_once_with(
+            str(inbox), False, bridge.WIN32_NOTIFY_FILTER
+        )
+        self.assertEqual(
+            k32.WaitForSingleObject.call_args_list[0].args,
+            (42, 2500),
+        )
+        self.assertEqual(
+            k32.WaitForSingleObject.call_args_list[1].args,
+            (42, bridge.WIN32_INFINITE),
+        )
+        k32.FindNextChangeNotification.assert_called_once_with(42)
+        k32.FindCloseChangeNotification.assert_called_once_with(42)
 
 
 if __name__ == "__main__":

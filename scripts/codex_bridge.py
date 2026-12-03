@@ -1,31 +1,33 @@
 #!/usr/bin/env python3
-"""Event-driven (zero-polling) communication bridge between Gemini and Codex Desktop.
+"""Event-driven (zero-polling) cross-platform communication bridge between Gemini and Codex Desktop.
+
+Supported platforms (pure OS kernel wait, strictly NO polling, NO sleep loops, stdlib only):
+- macOS / BSD: `select.kqueue()` + `KQ_FILTER_VNODE` on `inbox/<thread_id>/`.
+- Windows:     Win32 `FindFirstChangeNotificationW` + `WaitForSingleObject` + `FindNextChangeNotification`.
+- Linux:       `inotify` (`IN_MOVED_TO | IN_CLOSE_WRITE`) + `select.select()`.
 
 Role separation:
 - Gemini: review, acceptance, and optimization only (dispatches instructions and evaluates results).
 - Codex (GPT) on Codex Desktop: concrete implementation, execution, and verification.
 
-Transport architecture (strictly NO polling, NO sleep loops, sandbox-safe):
+Transport architecture:
 - Outbound (Gemini -> Codex Desktop):
     `codex queue --thread <thread_id> --message <envelope> --resume`
 - Inbound (Codex Desktop -> Gemini):
-    macOS kernel `kqueue` (`KQ_FILTER_VNODE` on `inbox/<thread_id>/`) fed by atomic
-    cross-directory `rename(2)` message drops (`tmp/` -> `inbox/<thread_id>/`).
-    Why atomic VNODE inbox over AF_UNIX-only:
-      1. Pure kernel wakeup (`select.kqueue()`), 0% CPU, zero polling, zero `time.sleep()`.
-      2. Pure filesystem I/O in `/tmp` — works inside Codex Desktop's `workspace-write`
-         (`network_access: False`, `exclude_slash_tmp: False`) Seatbelt sandbox with ZERO
-         network syscalls and ZERO approval popups.
-      3. Zero lost messages — replies pushed while Gemini is not actively waiting stay safely
-         in the thread's persistent inbox and are delivered immediately on the next `recv`/`send`.
-    Supported push producers:
-      - Direct structured push (`codex_bridge.py reply`) invoked by Codex inside its sandbox.
-      - Automatic Codex Desktop `Stop` hook (`codex_bridge.py hook-stop`), deduplicated by `msg_id`.
+    Atomic cross-directory `os.replace()` message drops (`tmp/` -> `inbox/<thread_id>/`)
+    observed via native kernel directory-change notifications:
+      1. Pure kernel wakeup, 0% CPU, zero polling, zero sleep loops.
+      2. Pure filesystem I/O inside local temp dir (`/tmp/codex-bridge` on POSIX,
+         `%TEMP%\\codex-bridge` on Windows) — works inside Codex Desktop's `workspace-write`
+         (`network_access: False`) sandbox with ZERO network syscalls and ZERO approval popups.
+      3. Zero lost messages — replies pushed while Gemini is not actively waiting persist in
+         the thread's inbox and are delivered immediately on the next `recv`/`send`.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 from datetime import datetime, timezone
 import glob
 import json
@@ -36,16 +38,12 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 
 SCRIPT_PATH = Path(__file__).resolve()
-DEFAULT_STATE_DIR = Path(
-    os.environ.get(
-        "CODEX_BRIDGE_STATE_DIR",
-        os.environ.get("CODEX_BRIDGE_SOCKET_DIR", "/tmp/codex-bridge"),
-    )
-)
 DEFAULT_CODEX_HOME = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
 DEFAULT_TIMEOUT_SEC = 1800
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap per message
@@ -62,6 +60,27 @@ MACOS_CODEX_CANDIDATES = (
     Path("/usr/local/bin/codex"),
 )
 
+# Win32 constants for zero-polling directory change notifications
+WIN32_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+WIN32_FILE_NOTIFY_CHANGE_FILE_NAME = 0x00000001
+WIN32_FILE_NOTIFY_CHANGE_SIZE = 0x00000008
+WIN32_FILE_NOTIFY_CHANGE_LAST_WRITE = 0x00000010
+WIN32_NOTIFY_FILTER = (
+    WIN32_FILE_NOTIFY_CHANGE_FILE_NAME
+    | WIN32_FILE_NOTIFY_CHANGE_SIZE
+    | WIN32_FILE_NOTIFY_CHANGE_LAST_WRITE
+)
+WIN32_WAIT_OBJECT_0 = 0x00000000
+WIN32_WAIT_TIMEOUT = 0x00000102
+WIN32_WAIT_FAILED = 0xFFFFFFFF
+WIN32_INFINITE = 0xFFFFFFFF
+
+# Linux inotify constants
+LINUX_IN_CLOSE_WRITE = 0x00000008
+LINUX_IN_MOVED_TO = 0x00000080
+LINUX_IN_NONBLOCK = 0o0004000
+LINUX_IN_CLOEXEC = 0o2000000
+
 PHASE_TITLES = {
     "task": "IMPLEMENTATION TASK (Gemini Reviewer -> Codex Executor)",
     "review": "REVIEW & FIX REQUEST (Gemini Reviewer -> Codex Executor)",
@@ -73,6 +92,40 @@ PHASE_TITLES = {
 
 class BridgeError(RuntimeError):
     """Expected operational error with an actionable message."""
+
+
+def is_windows_platform() -> bool:
+    return os.name == "nt"
+
+
+def configure_stdio_utf8() -> None:
+    """Ensure UTF-8 stdio on Windows consoles so Chinese/Unicode output never hits GBK errors."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def default_state_dir(
+    *,
+    is_windows: bool | None = None,
+    env: dict[str, str] | os._Environ[str] | None = None,
+) -> Path:
+    env_map = os.environ if env is None else env
+    env_dir = env_map.get("CODEX_BRIDGE_STATE_DIR") or env_map.get("CODEX_BRIDGE_SOCKET_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    win = is_windows_platform() if is_windows is None else is_windows
+    if win:
+        return Path(tempfile.gettempdir()) / "codex-bridge"
+    # On macOS, /tmp is explicitly permitted by Codex's workspace-write sandbox (exclude_slash_tmp=false).
+    return Path("/tmp/codex-bridge")
+
+
+DEFAULT_STATE_DIR = default_state_dir()
 
 
 def utc_now_iso() -> str:
@@ -94,10 +147,70 @@ def shlex_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
-def find_codex_binary(explicit: str | None = None) -> str:
+def quote_cli_arg(value: str, *, is_windows: bool | None = None) -> str:
+    """Quote a CLI argument safely for either POSIX shells or Windows cmd/PowerShell."""
+    win = is_windows_platform() if is_windows is None else is_windows
+    if not win:
+        return shlex_quote(value)
+    if value and re.fullmatch(r"[A-Za-z0-9_@%+=:,./\\-]+", value):
+        return value
+    return subprocess.list2cmdline([value])
+
+
+def windows_codex_candidates(env: dict[str, str] | os._Environ[str] | None = None) -> list[Path]:
+    env_map = os.environ if env is None else env
+    candidates: list[Path] = []
+    local_app = env_map.get("LOCALAPPDATA")
+    app_data = env_map.get("APPDATA")
+    prog_files = env_map.get("ProgramFiles")
+    user_profile = env_map.get("USERPROFILE") or str(Path.home())
+
+    if local_app:
+        la = Path(local_app)
+        candidates.extend(
+            [
+                la / "Programs" / "Codex" / "resources" / "codex-cli" / "codex.exe",
+                la / "Programs" / "Codex" / "resources" / "codex.exe",
+                la / "Programs" / "ChatGPT" / "resources" / "codex-cli" / "codex.exe",
+                la / "Programs" / "ChatGPT" / "resources" / "codex.exe",
+                la / "Microsoft" / "WindowsApps" / "codex.exe",
+            ]
+        )
+    if prog_files:
+        pf = Path(prog_files)
+        candidates.extend(
+            [
+                pf / "Codex" / "resources" / "codex-cli" / "codex.exe",
+                pf / "ChatGPT" / "resources" / "codex-cli" / "codex.exe",
+            ]
+        )
+    if user_profile:
+        candidates.append(Path(user_profile) / ".cargo" / "bin" / "codex.exe")
+    if app_data:
+        ad = Path(app_data)
+        candidates.extend(
+            [
+                ad / "npm" / "codex.exe",
+                ad / "npm" / "codex.cmd",
+            ]
+        )
+    return candidates
+
+
+def _is_executable_file(path: Path, *, is_windows: bool | None = None) -> bool:
+    if not path.is_file():
+        return False
+    win = is_windows_platform() if is_windows is None else is_windows
+    if win:
+        return path.suffix.lower() in (".exe", ".cmd", ".bat", ".com", "")
+    return os.access(path, os.X_OK)
+
+
+def find_codex_binary(explicit: str | None = None, *, is_windows: bool | None = None) -> str:
+    win = is_windows_platform() if is_windows is None else is_windows
     if explicit:
         path = Path(explicit).expanduser()
-        if path.is_file() and os.access(path, os.X_OK):
+        if _is_executable_file(path, is_windows=win):
             return str(path)
         found = shutil.which(explicit)
         if found:
@@ -106,10 +219,23 @@ def find_codex_binary(explicit: str | None = None) -> str:
 
     env_bin = os.environ.get("CODEX_BIN")
     if env_bin:
-        return find_codex_binary(env_bin)
+        return find_codex_binary(env_bin, is_windows=win)
+
+    if win:
+        for name in ("codex.exe", "codex", "codex.cmd"):
+            found = shutil.which(name)
+            if found:
+                return found
+        for candidate in windows_codex_candidates():
+            if _is_executable_file(candidate, is_windows=True):
+                return str(candidate)
+        raise BridgeError(
+            "Could not locate `codex` binary on Windows. Set --codex-bin or CODEX_BIN, "
+            "or ensure Codex Desktop / `@openai/codex` is installed and on PATH."
+        )
 
     for candidate in MACOS_CODEX_CANDIDATES:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        if _is_executable_file(candidate, is_windows=False):
             return str(candidate)
 
     found = shutil.which("codex")
@@ -118,16 +244,44 @@ def find_codex_binary(explicit: str | None = None) -> str:
 
     raise BridgeError(
         "Could not locate `codex` binary. Set --codex-bin or CODEX_BIN, "
-        "or ensure Codex Desktop (/Applications/ChatGPT.app) or /usr/local/bin/codex is installed."
+        "or ensure Codex Desktop or `codex` CLI is installed."
     )
+
+
+def build_codex_argv(
+    codex_bin: str,
+    args: list[str],
+    *,
+    is_windows: bool | None = None,
+    node_bin: str | None = None,
+) -> list[str]:
+    """Build argv for invoking `codex`, avoiding Windows `cmd.exe` quoting issues for `.cmd` shims."""
+    win = is_windows_platform() if is_windows is None else is_windows
+    if win and codex_bin.lower().endswith((".cmd", ".bat")):
+        shim = Path(codex_bin)
+        # Prefer running npm's JS entrypoint directly via `node.exe` so multiline UTF-8 messages
+        # pass natively through CreateProcessW without cmd.exe metacharacter corruption.
+        js_candidates = (
+            shim.parent / "node_modules" / "@openai" / "codex" / "bin" / "codex.js",
+            shim.parent / "node_modules" / "@openai" / "codex" / "dist" / "cli.js",
+        )
+        resolved_node = node_bin or shutil.which("node.exe") or shutil.which("node")
+        if resolved_node:
+            for js_entry in js_candidates:
+                if js_entry.is_file():
+                    return [resolved_node, str(js_entry), *args]
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        return [comspec, "/d", "/c", codex_bin, *args]
+    return [codex_bin, *args]
 
 
 def ensure_private_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+    if not is_windows_platform():
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
     return path
 
 
@@ -183,18 +337,22 @@ def load_binding(state_dir: Path) -> dict | None:
         return None
 
 
-def save_binding(state_dir: Path, data: dict) -> Path:
-    ensure_private_dir(state_dir)
-    tmp = staging_dir(state_dir) / f".binding-{uuid.uuid4().hex}.json"
-    target = binding_path(state_dir)
-    raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _atomic_write_bytes(tmp_path: Path, dst_path: Path, raw: bytes) -> None:
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, raw)
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(str(tmp), str(target))
+    os.replace(str(tmp_path), str(dst_path))
+
+
+def save_binding(state_dir: Path, data: dict) -> Path:
+    ensure_private_dir(state_dir)
+    tmp = staging_dir(state_dir) / f".binding-{uuid.uuid4().hex}.json"
+    target = binding_path(state_dir)
+    raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(tmp, target, raw)
     return target
 
 
@@ -299,7 +457,7 @@ def resolve_thread_id(
             return bound["thread_id"].strip(), bound.get("thread_name")
         raise BridgeError(
             "No --thread provided and no thread is bound yet. "
-            "Run `python3 scripts/codex_bridge.py bind --thread <UUID>` or pass --thread <UUID>."
+            "Run `codex_bridge.py bind --thread <UUID>` or pass --thread <UUID>."
         )
 
     sessions = load_session_index(codex_home)
@@ -316,7 +474,7 @@ def resolve_thread_id(
     if not matches:
         raise BridgeError(
             f"Thread name {ref!r} not found in {codex_home / 'session_index.jsonl'}. "
-            "Run `python3 scripts/codex_bridge.py threads` to list available thread UUIDs and names."
+            "Run `codex_bridge.py threads` to list available thread UUIDs and names."
         )
     if len(matches) > 1:
         print(
@@ -346,13 +504,14 @@ def is_msg_already_replied(state_dir: Path, thread_id: str, msg_id: str) -> bool
 
 
 def deliver_inbox_message(state_dir: Path, thread_id: str, payload: dict) -> Path:
-    """Atomically deliver a JSON message into inbox/<thread_id>/ via cross-dir rename(2).
+    """Atomically deliver a JSON message into inbox/<thread_id>/ via cross-dir rename.
 
     Staging in `state_dir/tmp/` before `os.replace()` into `state_dir/inbox/<thread_id>/`
     guarantees:
     - Readers never observe a partial write.
-    - macOS kqueue `KQ_NOTE_WRITE` fires on `inbox/<thread_id>/` ONLY once the full file exists.
-    - Pure filesystem syscalls in `/tmp`: works inside Codex `workspace-write` sandbox.
+    - Kernel directory notifications (kqueue / Win32 ChangeNotification / inotify) fire ONLY
+      once the complete file exists in `inbox/<thread_id>/`.
+    - Pure filesystem syscalls inside temp dir: works inside Codex `workspace-write` sandbox.
     """
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     if len(raw) > MAX_MESSAGE_BYTES:
@@ -363,15 +522,7 @@ def deliver_inbox_message(state_dir: Path, thread_id: str, payload: dict) -> Pat
     filename = f"{time.time_ns():020d}_{uuid.uuid4().hex[:12]}.json"
     tmp_path = stage / f".{filename}"
     dst_path = inbox / filename
-
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-    os.replace(str(tmp_path), str(dst_path))
+    _atomic_write_bytes(tmp_path, dst_path, raw)
     return dst_path
 
 
@@ -388,7 +539,7 @@ def archive_inbox_file(src: Path, thread_id: str, state_dir: Path) -> Path | Non
     try:
         os.replace(str(src), str(dst))
         return dst
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError, OSError):
         return None
 
 
@@ -438,6 +589,189 @@ def matches_expected_message(
     return True, "untagged event accepted"
 
 
+class BaseInboxWatcher:
+    """Platform-specific zero-polling kernel directory watcher."""
+
+    mechanism: str = "unknown"
+
+    def wait(self, timeout: float | None) -> bool:
+        """Block until a directory change occurs. Returns True on event, False on timeout."""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+    def __enter__(self) -> BaseInboxWatcher:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class KqueueInboxWatcher(BaseInboxWatcher):
+    """macOS / BSD kernel watcher via `select.kqueue()` + `KQ_FILTER_VNODE`."""
+
+    mechanism = "select.kqueue + KQ_FILTER_VNODE (atomic cross-dir rename)"
+
+    def __init__(self, inbox: Path) -> None:
+        self._dir_fd = os.open(str(inbox), os.O_RDONLY)
+        self._kq = select.kqueue()
+        try:
+            kev = select.kevent(
+                self._dir_fd,
+                filter=select.KQ_FILTER_VNODE,
+                flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_RENAME,
+            )
+            self._kq.control([kev], 0, 0)
+        except Exception:
+            self.close()
+            raise
+
+    def wait(self, timeout: float | None) -> bool:
+        events = self._kq.control(None, 16, timeout)
+        return bool(events)
+
+    def close(self) -> None:
+        if getattr(self, "_kq", None) is not None:
+            try:
+                self._kq.close()
+            except OSError:
+                pass
+            self._kq = None  # type: ignore[assignment]
+        if getattr(self, "_dir_fd", None) is not None:
+            try:
+                os.close(self._dir_fd)
+            except OSError:
+                pass
+            self._dir_fd = None  # type: ignore[assignment]
+
+
+class Win32InboxWatcher(BaseInboxWatcher):
+    """Windows kernel watcher via `FindFirstChangeNotificationW` + `WaitForSingleObject`."""
+
+    mechanism = "Win32 FindFirstChangeNotificationW + WaitForSingleObject (atomic cross-dir rename)"
+
+    def __init__(self, inbox: Path, *, kernel32=None) -> None:
+        if kernel32 is None:
+            kernel32 = self._load_kernel32()
+        self._k32 = kernel32
+        handle = self._k32.FindFirstChangeNotificationW(str(inbox), False, WIN32_NOTIFY_FILTER)
+        if handle is None or handle == WIN32_INVALID_HANDLE_VALUE or handle == 0:
+            err = ctypes.get_last_error()
+            raise BridgeError(
+                f"Win32 FindFirstChangeNotificationW failed for {inbox} (WinError {err})."
+            )
+        self._handle = handle
+
+    @staticmethod
+    def _load_kernel32():
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.FindFirstChangeNotificationW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        k32.FindFirstChangeNotificationW.restype = ctypes.c_void_p
+        k32.FindNextChangeNotification.argtypes = [ctypes.c_void_p]
+        k32.FindNextChangeNotification.restype = ctypes.c_int
+        k32.FindCloseChangeNotification.argtypes = [ctypes.c_void_p]
+        k32.FindCloseChangeNotification.restype = ctypes.c_int
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.WaitForSingleObject.restype = ctypes.c_uint32
+        return k32
+
+    def wait(self, timeout: float | None) -> bool:
+        if timeout is None:
+            wait_ms = WIN32_INFINITE
+        else:
+            wait_ms = min(max(0, int(timeout * 1000)), WIN32_INFINITE - 1)
+        res = self._k32.WaitForSingleObject(self._handle, wait_ms)
+        if res == WIN32_WAIT_TIMEOUT:
+            return False
+        if res == WIN32_WAIT_OBJECT_0:
+            # Re-arm BEFORE caller rescans the directory so arrivals during scan are never missed.
+            if not self._k32.FindNextChangeNotification(self._handle):
+                err = ctypes.get_last_error()
+                raise BridgeError(f"Win32 FindNextChangeNotification failed (WinError {err}).")
+            return True
+        err = ctypes.get_last_error()
+        raise BridgeError(f"Win32 WaitForSingleObject failed (result={res}, WinError {err}).")
+
+    def close(self) -> None:
+        handle = getattr(self, "_handle", None)
+        if handle is not None and handle != WIN32_INVALID_HANDLE_VALUE:
+            try:
+                self._k32.FindCloseChangeNotification(handle)
+            except Exception:
+                pass
+            self._handle = None
+
+
+class InotifyInboxWatcher(BaseInboxWatcher):
+    """Linux kernel watcher via `inotify_init1` + `inotify_add_watch` + `select.select`."""
+
+    mechanism = "Linux inotify (IN_MOVED_TO|IN_CLOSE_WRITE) + select (atomic cross-dir rename)"
+
+    def __init__(self, inbox: Path) -> None:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.inotify_init1.argtypes = [ctypes.c_int]
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+
+        fd = libc.inotify_init1(LINUX_IN_NONBLOCK | LINUX_IN_CLOEXEC)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise BridgeError(f"Linux inotify_init1 failed (errno={err}).")
+        self._fd = fd
+        wd = libc.inotify_add_watch(
+            fd,
+            os.fsencode(str(inbox)),
+            LINUX_IN_MOVED_TO | LINUX_IN_CLOSE_WRITE,
+        )
+        if wd < 0:
+            err = ctypes.get_errno()
+            self.close()
+            raise BridgeError(f"Linux inotify_add_watch failed for {inbox} (errno={err}).")
+
+    def wait(self, timeout: float | None) -> bool:
+        ready, _, _ = select.select([self._fd], [], [], timeout)
+        if not ready:
+            return False
+        # Drain pending inotify event structs so next select blocks cleanly.
+        while True:
+            try:
+                chunk = os.read(self._fd, 4096)
+                if not chunk:
+                    break
+            except BlockingIOError:
+                break
+        return True
+
+    def close(self) -> None:
+        fd = getattr(self, "_fd", None)
+        if fd is not None and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self._fd = None
+
+
+def create_inbox_watcher(inbox: Path) -> BaseInboxWatcher:
+    if is_windows_platform():
+        return Win32InboxWatcher(inbox)
+    if hasattr(select, "kqueue"):
+        return KqueueInboxWatcher(inbox)
+    if sys.platform.startswith("linux"):
+        return InotifyInboxWatcher(inbox)
+    raise BridgeError(
+        f"Unsupported platform {sys.platform!r}: requires macOS/BSD kqueue, Windows Win32 "
+        "FindFirstChangeNotificationW, or Linux inotify for zero-polling wait."
+    )
+
+
 def wait_for_inbox_message(
     *,
     state_dir: Path,
@@ -449,35 +783,24 @@ def wait_for_inbox_message(
     continuous: bool = False,
     min_sent_at_ns: int | None = None,
     on_event=None,
+    watcher_factory=create_inbox_watcher,
 ) -> dict | None:
-    """Wait for a pushed message in `inbox/<thread_id>/` using macOS kernel `kqueue` EVFILT_VNODE.
+    """Wait for a pushed message in `inbox/<thread_id>/` using native OS kernel notifications.
 
     Strictly ZERO polling and ZERO sleep loops:
-    1. Opens `inbox/<thread_id>/` and arms `KQ_FILTER_VNODE` BEFORE scanning (no TOCTOU race).
+    1. Arms kernel watcher BEFORE scanning existing files (eliminates TOCTOU race).
     2. Consumes any already-present matching messages (zero lost messages).
-    3. Sleeps in kernel `kq.control()` until a new message is atomically renamed into the directory.
+    3. Sleeps in kernel (`kqueue` / Win32 `WaitForSingleObject` / `inotify`) until a new
+       message is atomically renamed into `inbox/<thread_id>/`.
     """
-    if not hasattr(select, "kqueue"):
-        raise BridgeError("This script requires macOS/BSD kqueue (`select.kqueue`) for zero-polling event wait.")
-
     inbox = inbox_dir_for_thread(thread_id, state_dir)
-    dir_fd = os.open(str(inbox), os.O_RDONLY)
-    kq = select.kqueue()
-    seen_ignored: set[str] = set()
+    seen_files: set[str] = set()
     deadline = None if (timeout is None or timeout <= 0) else (time.monotonic() + timeout)
 
-    try:
-        kev = select.kevent(
-            dir_fd,
-            filter=select.KQ_FILTER_VNODE,
-            flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-            fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_RENAME,
-        )
-        kq.control([kev], 0, 0)
-
+    with watcher_factory(inbox) as watcher:
         while True:
             for msg_file in list_inbox_files(inbox):
-                if msg_file.name in seen_ignored:
+                if msg_file.name in seen_files:
                     continue
                 try:
                     raw = msg_file.read_text(encoding="utf-8")
@@ -485,7 +808,7 @@ def wait_for_inbox_message(
                 except FileNotFoundError:
                     continue
                 except (OSError, json.JSONDecodeError) as exc:
-                    seen_ignored.add(msg_file.name)
+                    seen_files.add(msg_file.name)
                     print(
                         f"[codex-bridge] Skipping unreadable inbox file {msg_file.name}: {exc}",
                         file=sys.stderr,
@@ -494,7 +817,7 @@ def wait_for_inbox_message(
                     continue
 
                 if not isinstance(event, dict):
-                    seen_ignored.add(msg_file.name)
+                    seen_files.add(msg_file.name)
                     continue
 
                 matched, reason = matches_expected_message(
@@ -505,8 +828,7 @@ def wait_for_inbox_message(
                     min_sent_at_ns=min_sent_at_ns,
                 )
                 if not matched:
-                    seen_ignored.add(msg_file.name)
-                    # Clean up confirmed earlier-turn stop_hook noise so inbox stays tidy.
+                    seen_files.add(msg_file.name)
                     if (
                         expected_msg_id
                         and event.get("source") == "stop_hook"
@@ -522,6 +844,7 @@ def wait_for_inbox_message(
                     )
                     continue
 
+                seen_files.add(msg_file.name)
                 archive_inbox_file(msg_file, thread_id, state_dir)
                 is_progress = event.get("status") == "progress"
                 if is_progress and not continuous:
@@ -548,40 +871,33 @@ def wait_for_inbox_message(
                         f"Timed out after {timeout}s waiting for push message from Codex Desktop."
                     )
 
-            events = kq.control(None, 16, remaining)
-            if not events:
+            signaled = watcher.wait(remaining)
+            if not signaled:
                 raise TimeoutError(
                     f"Timed out after {timeout}s waiting for push message from Codex Desktop."
                 )
-    finally:
-        kq.close()
-        os.close(dir_fd)
+
+
+def _run_utf8(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
 
 
 def capture_git_snapshot(cwd: Path) -> dict | None:
     """Capture lightweight git state (HEAD + porcelain status) for Gemini's before/after review."""
     try:
-        top = subprocess.run(
-            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        top = _run_utf8(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"])
         if top.returncode != 0:
             return None
         repo_root = top.stdout.strip()
-        head = subprocess.run(
-            ["git", "-C", repo_root, "rev-parse", "HEAD"],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        status = subprocess.run(
-            ["git", "-C", repo_root, "status", "--porcelain=v1"],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        head = _run_utf8(["git", "-C", repo_root, "rev-parse", "HEAD"])
+        status = _run_utf8(["git", "-C", repo_root, "status", "--porcelain=v1"])
         status_map: dict[str, str] = {}
         for line in status.stdout.splitlines():
             if len(line) >= 4:
@@ -615,22 +931,13 @@ def build_review_diff_snapshot(before: dict | None, cwd: Path) -> dict | None:
     )
     all_dirty = sorted(after_map.keys())
 
-    diff_stat = ""
     if before.get("head") and after.get("head") and before["head"] != after["head"]:
-        stat_proc = subprocess.run(
-            ["git", "-C", repo_root, "diff", "--stat", f"{before['head']}..{after['head']}"],
-            text=True,
-            capture_output=True,
-            check=False,
+        stat_proc = _run_utf8(
+            ["git", "-C", repo_root, "diff", "--stat", f"{before['head']}..{after['head']}"]
         )
         diff_stat = stat_proc.stdout.strip()
     else:
-        stat_proc = subprocess.run(
-            ["git", "-C", repo_root, "diff", "--stat"],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        stat_proc = _run_utf8(["git", "-C", repo_root, "diff", "--stat"])
         diff_stat = stat_proc.stdout.strip()
 
     return {
@@ -653,24 +960,29 @@ def format_dispatch_message(
     state_dir: Path,
     script_path: Path = SCRIPT_PATH,
     no_envelope: bool = False,
+    is_windows: bool | None = None,
 ) -> str:
     if no_envelope:
         return body
 
+    win = is_windows_platform() if is_windows is None else is_windows
     title = PHASE_TITLES.get(phase, PHASE_TITLES["task"])
+    default_dir = default_state_dir(is_windows=win)
     state_dir_arg = (
         ""
-        if state_dir == DEFAULT_STATE_DIR
-        else f" --state-dir {shlex_quote(str(state_dir))}"
+        if state_dir == default_dir
+        else f" --state-dir {quote_cli_arg(str(state_dir), is_windows=win)}"
     )
+    python_cmd = "python" if win else "python3"
     reply_cmd = (
-        f"python3 {shlex_quote(str(script_path))} reply"
+        f"{python_cmd} {quote_cli_arg(str(script_path), is_windows=win)} reply"
         f"{state_dir_arg}"
         f" --thread {thread_id}"
         f" --msg-id {msg_id}"
         f" --status done"
         f' --summary "<简明汇报：改动文件、核心修改、验证命令与结果、剩余风险>"'
     )
+    shell_fence = "powershell" if win else "bash"
 
     if phase == "raw":
         return f"[codex-bridge msg_id={msg_id}]\n\n{body}\n"
@@ -692,8 +1004,8 @@ def format_dispatch_message(
         f"{body}\n\n"
         f"### 完成后回复协议（纯事件推送，沙箱内直接可执行，禁止轮询）\n"
         f"1. 请在最终回复中列出：改动文件清单、关键改动说明、实际运行的验证命令与结果、是否存在剩余风险或待澄清点。\n"
-        f"2. 完成后执行以下单行命令推送结果给等待中的 Gemini（仅写 `/tmp` 原子消息文件，不触发联网权限审批）：\n"
-        f"```bash\n"
+        f"2. 完成后执行以下单行命令推送结果给等待中的 Gemini（仅写本地临时目录原子消息文件，不触发联网权限审批）：\n"
+        f"```{shell_fence}\n"
         f"{reply_cmd}\n"
         f"```\n"
         f"（中间进展可用 `--status progress`；若阻塞或需澄清，改为 `--status blocked` 或 `--status need_clarification`；可附加 `--files a,b` 与 `--verification \"...\"`。）\n"
@@ -711,18 +1023,18 @@ def run_codex_queue(
     remote_auth_token_env: str | None = None,
     extra_config: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = [codex_bin, "queue", "--thread", thread_id, "--message", message]
+    q_args = ["queue", "--thread", thread_id, "--message", message]
     if resume:
-        cmd.append("--resume")
+        q_args.append("--resume")
     if cd:
-        cmd.extend(["--cd", cd])
+        q_args.extend(["--cd", cd])
     if remote:
-        cmd.extend(["--remote", remote])
+        q_args.extend(["--remote", remote])
     if remote_auth_token_env:
-        cmd.extend(["--remote-auth-token-env", remote_auth_token_env])
+        q_args.extend(["--remote-auth-token-env", remote_auth_token_env])
     for cfg in extra_config or []:
-        cmd.extend(["-c", cfg])
-    return subprocess.run(cmd, text=True, capture_output=True, check=False)
+        q_args.extend(["-c", cfg])
+    return _run_utf8(build_codex_argv(codex_bin, q_args))
 
 
 def extract_text_from_content(content: object) -> str:
@@ -925,6 +1237,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     thread_ref = args.thread or (bound.get("thread_id") if bound else None)
 
     result: dict[str, object] = {
+        "platform": sys.platform,
         "state_dir": str(state_dir),
         "binding_file": str(binding_path(state_dir)),
         "bound": bool(bound),
@@ -942,10 +1255,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         result["unread_inbox_count"] = len(unread)
         result["inbox_dir"] = str(inbox)
 
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    else:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -990,7 +1300,6 @@ def cmd_send(args: argparse.Namespace) -> int:
         no_envelope=args.no_envelope,
     )
 
-    # Ensure inbox exists BEFORE calling `codex queue` so fast replies never race.
     inbox = inbox_dir_for_thread(thread_id, state_dir)
     dispatch_ns = time.time_ns()
 
@@ -1054,7 +1363,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     print(
         f"[codex-bridge] Queued {msg_id} (phase={args.phase}) to thread {thread_id}"
         f"{f' ({thread_name})' if thread_name else ''}; "
-        f"waiting via kqueue(EVFILT_VNODE) on {inbox} (zero polling)...",
+        f"waiting via native OS kernel watcher on {inbox} (zero polling)...",
         file=sys.stderr,
         flush=True,
     )
@@ -1100,7 +1409,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_recv(args: argparse.Namespace) -> int:
-    """Consume unread pushed messages or block in kqueue(EVFILT_VNODE) until one arrives."""
+    """Consume unread pushed messages or block in OS kernel watcher until one arrives."""
     codex_home = Path(args.codex_home).expanduser()
     state_dir = Path(args.state_dir).expanduser()
     thread_id, _ = resolve_thread_id(args.thread, codex_home=codex_home, state_dir=state_dir)
@@ -1140,7 +1449,7 @@ def cmd_recv(args: argparse.Namespace) -> int:
         return 0
 
     print(
-        f"[codex-bridge] Listening via kqueue(EVFILT_VNODE) on {inbox} (zero polling)...",
+        f"[codex-bridge] Listening via native OS kernel watcher on {inbox} (zero polling)...",
         file=sys.stderr,
         flush=True,
     )
@@ -1233,7 +1542,6 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
                 print("{}")
                 return 0
         else:
-            # Fast-skip threads that have never used this bridge (no inbox dir created yet).
             candidate_inbox = state_dir / "inbox" / sanitize_key(session_id)
             bound = load_binding(state_dir)
             if not candidate_inbox.is_dir() and (not bound or bound.get("thread_id") != session_id):
@@ -1245,7 +1553,6 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
         transcript_info = inspect_transcript_turn(transcript_path, turn_id=turn_id or None)
         matched_msg_id = str(transcript_info.get("matched_msg_id") or "")
 
-        # Avoid duplicate inbox delivery when Codex already pushed a terminal `reply` for this msg_id.
         if matched_msg_id and is_msg_already_replied(state_dir, session_id, matched_msg_id):
             print("{}")
             return 0
@@ -1278,11 +1585,20 @@ def cmd_hook_stop(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_hook_command(script_path: Path, state_dir: Path, only_bound: bool = False) -> str:
-    python_bin = shlex_quote(sys.executable or "python3")
-    base = f"{python_bin} {shlex_quote(str(script_path))} hook-stop"
-    if state_dir != DEFAULT_STATE_DIR:
-        base += f" --state-dir {shlex_quote(str(state_dir))}"
+def build_hook_command(
+    script_path: Path,
+    state_dir: Path,
+    only_bound: bool = False,
+    *,
+    is_windows: bool | None = None,
+    python_executable: str | None = None,
+) -> str:
+    win = is_windows_platform() if is_windows is None else is_windows
+    py = python_executable or sys.executable or ("python" if win else "python3")
+    python_bin = quote_cli_arg(py, is_windows=win)
+    base = f"{python_bin} {quote_cli_arg(str(script_path), is_windows=win)} hook-stop"
+    if state_dir != default_state_dir(is_windows=win):
+        base += f" --state-dir {quote_cli_arg(str(state_dir), is_windows=win)}"
     if only_bound:
         base += " --only-bound"
     return base
@@ -1404,6 +1720,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     codex_home = Path(args.codex_home).expanduser()
     state_dir = Path(args.state_dir).expanduser()
     report: dict[str, object] = {
+        "platform": sys.platform,
         "script_path": str(SCRIPT_PATH),
         "state_dir": str(state_dir),
         "codex_home": str(codex_home),
@@ -1414,8 +1731,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # 1. codex binary + queue support
     try:
         codex_bin = find_codex_binary(args.codex_bin)
-        ver = subprocess.run([codex_bin, "--version"], text=True, capture_output=True, check=False)
-        qhelp = subprocess.run([codex_bin, "queue", "--help"], text=True, capture_output=True, check=False)
+        ver = _run_utf8(build_codex_argv(codex_bin, ["--version"]))
+        qhelp = _run_utf8(build_codex_argv(codex_bin, ["queue", "--help"]))
         checks["codex_cli"] = {
             "ok": ver.returncode == 0 and qhelp.returncode == 0,
             "binary": codex_bin,
@@ -1449,33 +1766,39 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "hooks_file": str(codex_home / "hooks.json"),
     }
 
-    # 4. Zero-polling kqueue(EVFILT_VNODE) atomic-inbox self-test
+    # 4. Zero-polling kernel atomic-inbox self-test
     self_test_id = f"doctor-{uuid.uuid4().hex[:8]}"
     try:
-        import threading
-
-        inbox_dir_for_thread(self_test_id, state_dir)
+        inbox = inbox_dir_for_thread(self_test_id, state_dir)
         started = threading.Event()
         result_box: list[dict | None] = []
         err_box: list[BaseException] = []
+        mech_box: list[str] = []
+
+        def tracked_watcher_factory(path: Path) -> BaseInboxWatcher:
+            w = create_inbox_watcher(path)
+            mech_box.append(w.mechanism)
+            started.set()
+            return w
 
         def waiter():
             try:
-                started.set()
                 result_box.append(
                     wait_for_inbox_message(
                         state_dir=state_dir,
                         thread_id=self_test_id,
                         expected_msg_id="doctor_ping",
                         timeout=3.0,
+                        watcher_factory=tracked_watcher_factory,
                     )
                 )
             except BaseException as exc:
+                started.set()
                 err_box.append(exc)
 
         t = threading.Thread(target=waiter, daemon=True)
         t.start()
-        started.wait(timeout=1.0)
+        started.wait(timeout=2.0)
         deliver_inbox_message(
             state_dir,
             self_test_id,
@@ -1491,14 +1814,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         t.join(timeout=3.0)
         ok = (not err_box) and bool(result_box and result_box[0] and result_box[0].get("summary") == "pong")
-        checks["kqueue_vnode_push"] = {
+        checks["kernel_inbox_push"] = {
             "ok": ok,
-            "mechanism": "select.kqueue + KQ_FILTER_VNODE (atomic cross-dir rename)",
-            "state_dir": str(state_dir),
+            "mechanism": mech_box[0] if mech_box else "unknown",
+            "inbox_dir": str(inbox),
             **({"error": str(err_box[0])} if err_box else {}),
         }
     except Exception as exc:
-        checks["kqueue_vnode_push"] = {"ok": False, "error": str(exc)}
+        checks["kernel_inbox_push"] = {"ok": False, "error": str(exc)}
     finally:
         shutil.rmtree(state_dir / "inbox" / self_test_id, ignore_errors=True)
         shutil.rmtree(state_dir / "processed" / self_test_id, ignore_errors=True)
@@ -1510,7 +1833,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"[{name}] {json.dumps(info, ensure_ascii=False)}")
 
     all_critical_ok = bool(
-        checks.get("codex_cli", {}).get("ok") and checks.get("kqueue_vnode_push", {}).get("ok")
+        checks.get("codex_cli", {}).get("ok") and checks.get("kernel_inbox_push", {}).get("ok")
     )
     return 0 if all_critical_ok else 1
 
@@ -1519,8 +1842,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex_bridge.py",
         description=(
-            "Event-driven (zero-polling, sandbox-safe) bridge for commanding Codex Desktop via "
-            "`codex queue` and receiving push replies via macOS kqueue(EVFILT_VNODE) atomic inbox."
+            "Event-driven (zero-polling, cross-platform, sandbox-safe) bridge for commanding "
+            "Codex Desktop via `codex queue` and receiving push replies via OS kernel inbox notifications."
         ),
     )
     parser.add_argument(
@@ -1565,7 +1888,7 @@ def build_parser() -> argparse.ArgumentParser:
     # send
     p_send = sub.add_parser(
         "send",
-        help="Queue a message to Codex Desktop via `codex queue` and wait via kqueue push (zero polling)",
+        help="Queue a message to Codex Desktop via `codex queue` and wait via kernel push (zero polling)",
     )
     p_send.add_argument("--thread", default=None, help="Target Codex UUID or name (defaults to bound thread)")
     p_send.add_argument("--message", default=None, help="Message text (use '-' to read from stdin)")
@@ -1614,7 +1937,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_recv = sub.add_parser(
         "recv",
         aliases=["listen"],
-        help="Consume unread inbox message or wait via kqueue(EVFILT_VNODE) (zero polling)",
+        help="Consume unread inbox message or wait via OS kernel watcher (zero polling)",
     )
     p_recv.add_argument("--thread", default=None, help="Target Codex UUID or name (defaults to bound thread)")
     p_recv.add_argument("--msg-id", default=None, help="Optional msg_id filter")
@@ -1666,7 +1989,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninstall.set_defaults(func=cmd_uninstall_hook)
 
     # doctor
-    p_doctor = sub.add_parser("doctor", help="Verify Codex CLI, bound thread, hook state, and kqueue push IPC")
+    p_doctor = sub.add_parser("doctor", help="Verify Codex CLI, bound thread, hook state, and kernel push IPC")
     p_doctor.add_argument("--json", action="store_true", help="Output JSON")
     p_doctor.set_defaults(func=cmd_doctor)
 
@@ -1674,6 +1997,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
