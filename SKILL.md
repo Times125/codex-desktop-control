@@ -43,7 +43,7 @@ BRIDGE="<SKILL_DIR>/scripts/codex_bridge.py"
    python3 "<SKILL_DIR>/scripts/codex_bridge.py" status
    ```
 2. If not bound, or if the user specifies a different `thread-id` / workspace:
-   - Ask the user for their Codex Desktop `thread-id` (or list candidates with `threads --limit 10` and confirm which one to use).
+   - If the user did not supply a `thread-id`, ask them for it — tell them they can open a new session in Codex Desktop for this project and simply ask `"告诉我当前会话的 thread-id"` (or `"Tell me the thread-id of the current session"`), or list recent candidates with `threads --limit 10` and confirm which one to use.
    - Bind it once:
      ```bash
      python3 "<SKILL_DIR>/scripts/codex_bridge.py" bind --thread <THREAD_UUID>

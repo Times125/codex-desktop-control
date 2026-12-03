@@ -65,43 +65,62 @@ mkdir -p .agents/skills
 git clone https://github.com/Times125/codex-desktop-control.git .agents/skills/codex-desktop-control
 ```
 
-### 快速开始
+### 快速开始（推荐操作流程）
 
-1. **绑定目标 Codex Desktop 会话 `thread-id`**（只需绑定一次，后续命令无需再传 `--thread`）：
-   ```bash
-   # 查看最近的 Codex Desktop 会话列表
-   python3 ~/.agents/skills/codex-desktop-control/scripts/codex_bridge.py threads --limit 10
+#### 第 1 步：在 Codex Desktop 中获取 `thread-id`
 
-   # 绑定目标会话 UUID
-   python3 ~/.agents/skills/codex-desktop-control/scripts/codex_bridge.py bind --thread <YOUR_THREAD_UUID>
-
-   # 环境自检（检查 codex CLI、绑定状态、kqueue 推送回环）
-   python3 ~/.agents/skills/codex-desktop-control/scripts/codex_bridge.py doctor
+1. 打开 **Codex Desktop**，在你的目标项目目录下**新建一个会话**（保持会话打开即可）。
+2. 直接在该会话中用自然语言提问：
+   ```text
+   告诉我当前会话的 thread-id
    ```
-2. **在 Gemini (Antigravity) 对话中直接触发使用**：
-   - 直接说：「用 `codex-desktop-control` 把这个需求交给 Codex 实现，你负责审查、验收和优化。」
-   - Gemini 会自动加载 `SKILL.md`，按 `task → 审查真实 diff → review/optimize → accept` 闭环指挥 Codex Desktop。
-3. **手动 CLI 常用命令**：
-   ```bash
-   BRIDGE="$HOME/.agents/skills/codex-desktop-control/scripts/codex_bridge.py"
+3. 复制 Codex 返回的会话 UUID（格式类似 `11111111-1111-4111-8111-111111111111`）。
 
-   # 派发实现任务并零轮询等待回推
-   python3 "$BRIDGE" send --phase task --message "实现 XXX 功能并补充单元测试"
+> 也可以通过 CLI 查看最近的会话列表：
+> ```bash
+> python3 ~/.agents/skills/codex-desktop-control/scripts/codex_bridge.py threads --limit 10
+> ```
 
-   # 审查退回修改 / 提出优化要求
-   python3 "$BRIDGE" send --phase review --message "发现 2 处边界问题：..."
-   python3 "$BRIDGE" send --phase optimize --message "请按以下方案优化性能与结构：..."
+#### 第 2 步：在 Antigravity 中启用 Skill 并带上 `thread-id` 提需求
 
-   # 验收通过（非阻塞通知）
-   python3 "$BRIDGE" send --phase accept --no-wait --message "验收通过。"
+直接在 **Antigravity (Gemini)** 对话中指名使用 `codex-desktop-control`，并把刚才拿到的 `thread-id` 写进你的需求里即可：
 
-   # 查看绑定状态 / 消费离线未读消息
-   python3 "$BRIDGE" status
-   python3 "$BRIDGE" recv --drain
+```text
+使用 codex-desktop-control，thread-id 为 <YOUR_THREAD_UUID>。
+请帮我把下面这个需求交给 Codex 实现，你只负责规划、代码审查、验收和优化：
+<你的具体需求描述>
+```
 
-   # （可选）注册仅针对绑定会话生效的 Codex Stop Hook 兜底
-   python3 "$BRIDGE" install-hook --only-bound
-   ```
+- **首次使用**：Gemini 会自动完成该 `thread-id` 的绑定与健康检查，随后通过 `codex queue` 向 Codex Desktop 派发任务，并进入 `kqueue` 零轮询等待。
+- **自动闭环**：Codex 干完活自动回推后，Gemini 会自动拉取真实 `git diff` 快照进行独立代码审查；若发现问题或可优化点会自动发起 `review` / `optimize` 轮次，全部达标后发送 `accept` 签收并向你汇报。
+- **后续对话**：同一会话绑定完成后，后续需求直接说「用 `codex-desktop-control` 继续做 XXX」即可，**无需每次重复填写 `thread-id`**（如需切换会话，直接传入新的 `thread-id` 即可重新绑定）。
+
+#### 第 3 步：（可选）手动 CLI 常用命令
+
+```bash
+BRIDGE="$HOME/.agents/skills/codex-desktop-control/scripts/codex_bridge.py"
+
+# 手动绑定目标会话 UUID & 环境自检
+python3 "$BRIDGE" bind --thread <YOUR_THREAD_UUID>
+python3 "$BRIDGE" doctor
+
+# 派发实现任务并零轮询等待回推
+python3 "$BRIDGE" send --phase task --message "实现 XXX 功能并补充单元测试"
+
+# 审查退回修改 / 提出优化要求
+python3 "$BRIDGE" send --phase review --message "发现 2 处边界问题：..."
+python3 "$BRIDGE" send --phase optimize --message "请按以下方案优化性能与结构：..."
+
+# 验收通过（非阻塞通知）
+python3 "$BRIDGE" send --phase accept --no-wait --message "验收通过。"
+
+# 查看绑定状态 / 消费离线未读消息
+python3 "$BRIDGE" status
+python3 "$BRIDGE" recv --drain
+
+# （可选）注册仅针对绑定会话生效的 Codex Stop Hook 兜底
+python3 "$BRIDGE" install-hook --only-bound
+```
 
 ### 运行测试
 
@@ -183,43 +202,63 @@ mkdir -p .agents/skills
 git clone https://github.com/Times125/codex-desktop-control.git .agents/skills/codex-desktop-control
 ```
 
-### Quick Start
+### Quick Start (Recommended Workflow)
 
-1. **Bind your target Codex Desktop `thread-id`** (one-time setup; subsequent commands default to the bound thread):
-   ```bash
-   # List recent Codex Desktop threads
-   python3 ~/.agents/skills/codex-desktop-control/scripts/codex_bridge.py threads --limit 10
+#### Step 1: Get the `thread-id` from Codex Desktop
 
-   # Bind a thread UUID
-   python3 ~/.agents/skills/codex-desktop-control/scripts/codex_bridge.py bind --thread <YOUR_THREAD_UUID>
-
-   # Run environment & kqueue loopback self-check
-   python3 ~/.agents/skills/codex-desktop-control/scripts/codex_bridge.py doctor
+1. Open **Codex Desktop** and start a **new session** in your target project directory (keep the session open).
+2. Ask Codex directly in that session:
+   ```text
+   Tell me the thread-id of the current session
    ```
-2. **Invoke from Gemini (Antigravity)**:
-   - Prompt Gemini: *"Use `codex-desktop-control` to have Codex implement feature X while you review, verify, and optimize."*
-   - Gemini loads `SKILL.md` and orchestrates the `task → review/optimize → accept` loop automatically without polling.
-3. **Common CLI Commands**:
-   ```bash
-   BRIDGE="$HOME/.agents/skills/codex-desktop-control/scripts/codex_bridge.py"
+   *(Or in Chinese: `告诉我当前会话的 thread-id`)*
+3. Copy the returned session UUID (e.g. `11111111-1111-4111-8111-111111111111`).
 
-   # Dispatch a concrete implementation task and wait via kqueue
-   python3 "$BRIDGE" send --phase task --message "Implement feature X with unit tests"
+> Alternatively, list recent sessions via CLI:
+> ```bash
+> python3 ~/.agents/skills/codex-desktop-control/scripts/codex_bridge.py threads --limit 10
+> ```
 
-   # Send review feedback or optimization instructions
-   python3 "$BRIDGE" send --phase review --message "Fix these edge cases: ..."
-   python3 "$BRIDGE" send --phase optimize --message "Optimize performance and readability: ..."
+#### Step 2: Invoke the Skill in Antigravity with Your `thread-id`
 
-   # Non-blocking acceptance sign-off
-   python3 "$BRIDGE" send --phase accept --no-wait --message "Accepted."
+In **Antigravity (Gemini)**, invoke `codex-desktop-control` and include the `thread-id` right in your prompt:
 
-   # Inspect status or drain unread messages
-   python3 "$BRIDGE" status
-   python3 "$BRIDGE" recv --drain
+```text
+Use codex-desktop-control with thread-id <YOUR_THREAD_UUID>.
+Delegate the following task to Codex while you handle planning, code review, verification, and optimization:
+<Your task description>
+```
 
-   # (Optional) Register Stop Hook fallback scoped to the bound thread only
-   python3 "$BRIDGE" install-hook --only-bound
-   ```
+- **First run**: Gemini automatically binds `<YOUR_THREAD_UUID>`, dispatches the task via `codex queue`, and waits passively via `kqueue` (zero polling).
+- **Automated review loop**: Once Codex pushes its reply, Gemini independently inspects the real `git diff` snapshot, sends `review` / `optimize` follow-ups if needed, and closes with `accept` once verified.
+- **Subsequent turns**: Once bound, you don't need to repeat the `thread-id` in follow-up prompts — just ask Gemini to continue using `codex-desktop-control` (or pass a new `thread-id` anytime to switch sessions).
+
+#### Step 3: (Optional) Manual CLI Reference
+
+```bash
+BRIDGE="$HOME/.agents/skills/codex-desktop-control/scripts/codex_bridge.py"
+
+# Manually bind a thread UUID & run environment self-check
+python3 "$BRIDGE" bind --thread <YOUR_THREAD_UUID>
+python3 "$BRIDGE" doctor
+
+# Dispatch a concrete implementation task and wait via kqueue
+python3 "$BRIDGE" send --phase task --message "Implement feature X with unit tests"
+
+# Send review feedback or optimization instructions
+python3 "$BRIDGE" send --phase review --message "Fix these edge cases: ..."
+python3 "$BRIDGE" send --phase optimize --message "Optimize performance and readability: ..."
+
+# Non-blocking acceptance sign-off
+python3 "$BRIDGE" send --phase accept --no-wait --message "Accepted."
+
+# Inspect status or drain unread messages
+python3 "$BRIDGE" status
+python3 "$BRIDGE" recv --drain
+
+# (Optional) Register Stop Hook fallback scoped to the bound thread only
+python3 "$BRIDGE" install-hook --only-bound
+```
 
 ### Running Tests
 
