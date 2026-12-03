@@ -1,5 +1,9 @@
 # codex-desktop-control
 
+<p align="center">
+  <img src="assets/codex-desktop-control-poster.png" alt="Codex Desktop Control 海报：Gemini 审查，Codex 执行，跨平台事件驱动、零轮询" width="440">
+</p>
+
 [中文](#中文文档) | [English](#english-documentation)
 
 > Codex 黑话让人脑袋爆炸，只有说人话的 AI 工具才是好工具。本 Skill 的作用就是让 **Gemini 负责规划、审查、验收与优化**，让 **Codex Desktop (GPT) 专注干活执行**，通过 `codex queue` + 跨平台零轮询内核事件推送（支持 **macOS / Windows / Linux**）享受真正的 Vibe Coding。
