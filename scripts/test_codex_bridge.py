@@ -1,0 +1,521 @@
+"""Self-contained offline unit and macOS kqueue(EVFILT_VNODE) push-IPC tests for codex_bridge.py."""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import io
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+BRIDGE_SCRIPT = SCRIPT_DIR / "codex_bridge.py"
+sys.path.insert(0, str(SCRIPT_DIR))
+import codex_bridge as bridge  # noqa: E402
+
+
+class CodexBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="cbv2_", dir="/tmp")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.codex_home = self.root / "codex"
+        self.codex_home.mkdir()
+        self.state_dir = self.root / "state"
+        self.thread_uuid = "11111111-1111-4111-8111-111111111111"
+
+        index_entries = [
+            {
+                "id": "22222222-2222-4222-8222-222222222222",
+                "thread_name": "Duplicate Name",
+                "updated_at": "2026-01-01T01:00:00Z",
+            },
+            {
+                "id": self.thread_uuid,
+                "thread_name": "Duplicate Name",
+                "updated_at": "2026-01-01T09:29:39Z",
+            },
+            {
+                "id": "33333333-3333-4333-8333-333333333333",
+                "thread_name": "Other Thread",
+                "updated_at": "2026-01-01T07:22:33Z",
+            },
+        ]
+        (self.codex_home / "session_index.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in index_entries) + "\n",
+            encoding="utf-8",
+        )
+
+        session_dir = self.codex_home / "sessions" / "2026" / "01" / "01"
+        session_dir.mkdir(parents=True)
+        rollout = session_dir / f"rollout-2026-01-01T09-29-34-{self.thread_uuid}.jsonl"
+        rollout.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "session_meta",
+                            "payload": {
+                                "id": self.thread_uuid,
+                                "cwd": str(self.root),
+                                "originator": "Codex Desktop",
+                                "cli_version": "0.171.0",
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "turn_context",
+                            "payload": {
+                                "turn_id": "turn_init",
+                                "cwd": str(self.root),
+                                "model": "gpt-5.4",
+                                "approval_policy": "on-request",
+                                "sandbox_policy": {"type": "workspace-write", "network_access": False},
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        lock_dir = self.codex_home / "thread-writer-locks"
+        lock_dir.mkdir()
+        (lock_dir / f"{self.thread_uuid}.lock").write_text("", encoding="utf-8")
+
+    def _make_fake_codex(self, body: str) -> Path:
+        script = self.root / "fake_codex.py"
+        script.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        return script
+
+    def _init_temp_git_repo(self) -> Path:
+        repo = self.root / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "app.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "app.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        return repo
+
+    def test_zero_polling_invariant_no_sleep_in_bridge(self):
+        source = BRIDGE_SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        sleep_calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id == "sleep":
+                    sleep_calls.append(node.lineno)
+                elif isinstance(func, ast.Attribute) and func.attr == "sleep":
+                    sleep_calls.append(node.lineno)
+        self.assertEqual(sleep_calls, [], msg=f"Found forbidden sleep() calls at lines: {sleep_calls}")
+
+    def test_bind_and_default_thread_resolution(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = bridge.main(
+                [
+                    "--state-dir",
+                    str(self.state_dir),
+                    "--codex-home",
+                    str(self.codex_home),
+                    "bind",
+                    "--thread",
+                    self.thread_uuid,
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        data = json.loads(out.getvalue())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["binding"]["model"], "gpt-5.4")
+        self.assertTrue(data["binding"]["writer_lock_present"])
+
+        tid, name = bridge.resolve_thread_id(None, codex_home=self.codex_home, state_dir=self.state_dir)
+        self.assertEqual(tid, self.thread_uuid)
+        self.assertEqual(name, "Duplicate Name")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            tid2, _ = bridge.resolve_thread_id("Duplicate Name", codex_home=self.codex_home, state_dir=self.state_dir)
+        self.assertEqual(tid2, self.thread_uuid)
+        self.assertIn("Warning: 2 sessions share exact name", stderr.getvalue())
+
+    def test_format_dispatch_message_enforces_role_split(self):
+        msg = bridge.format_dispatch_message(
+            body="Implement retry backoff",
+            thread_id=self.thread_uuid,
+            msg_id="msg_test_01",
+            phase="review",
+            state_dir=self.state_dir,
+        )
+        self.assertIn("[codex-bridge msg_id=msg_test_01]", msg)
+        self.assertIn("REVIEW & FIX REQUEST", msg)
+        self.assertIn("Gemini 仅负责审查、验收与优化建议", msg)
+        self.assertIn("Codex / GPT", msg)
+        self.assertIn(str(BRIDGE_SCRIPT), msg)
+        self.assertIn(f"--thread {self.thread_uuid}", msg)
+        self.assertIn("--msg-id msg_test_01", msg)
+
+    def test_send_with_kqueue_push_progress_and_git_review_snapshot(self):
+        repo = self._init_temp_git_repo()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                bridge.main(
+                    [
+                        "--state-dir",
+                        str(self.state_dir),
+                        "--codex-home",
+                        str(self.codex_home),
+                        "bind",
+                        "--thread",
+                        self.thread_uuid,
+                    ]
+                ),
+                0,
+            )
+
+        captured_args_path = self.root / "captured.json"
+        worker_script = self.root / "fake_worker.py"
+        worker_script.write_text(
+            "\n".join(
+                [
+                    "import pathlib, subprocess, sys",
+                    "thread_id, msg_id = sys.argv[1], sys.argv[2]",
+                    f"pathlib.Path({str(repo / 'app.txt')!r}).write_text('v1\\nv2\\n', encoding='utf-8')",
+                    f"base = [sys.executable, {str(BRIDGE_SCRIPT)!r}, '--state-dir', {str(self.state_dir)!r}, '--codex-home', {str(self.codex_home)!r}, 'reply', '--thread', thread_id, '--msg-id', msg_id]",
+                    "subprocess.run(base + ['--status', 'progress', '--summary', 'editing app.txt'], check=True)",
+                    "subprocess.run(base + ['--status', 'done', '--files', 'app.txt', '--verification', 'unit test PASS', '--summary', 'updated app.txt'], check=True)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        fake_codex = self._make_fake_codex(
+            f"""
+import json, pathlib, re, subprocess, sys
+argv = sys.argv[1:]
+pathlib.Path({str(captured_args_path)!r}).write_text(json.dumps(argv), encoding="utf-8")
+msg = argv[argv.index("--message") + 1]
+m = re.search(r"\\[codex-bridge\\s+msg_id=([^\\]]+)\\]", msg)
+msg_id = m.group(1)
+thread_id = argv[argv.index("--thread") + 1]
+subprocess.Popen(
+    [sys.executable, {str(worker_script)!r}, thread_id, msg_id],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+)
+print("queued ok")
+"""
+        )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = bridge.main(
+                [
+                    "--state-dir",
+                    str(self.state_dir),
+                    "--codex-home",
+                    str(self.codex_home),
+                    "--codex-bin",
+                    str(fake_codex),
+                    "send",
+                    "--cd",
+                    str(repo),
+                    "--phase",
+                    "task",
+                    "--msg-id",
+                    "msg_round_1",
+                    "--message",
+                    "Update app.txt",
+                    "--timeout",
+                    "10",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0, msg=stderr.getvalue())
+
+        captured = json.loads(captured_args_path.read_text(encoding="utf-8"))
+        self.assertEqual(captured[0], "queue")
+        self.assertIn("--resume", captured)
+        self.assertEqual(captured[captured.index("--thread") + 1], self.thread_uuid)
+
+        event = json.loads(stdout.getvalue())
+        self.assertEqual(event["source"], "reply")
+        self.assertEqual(event["msg_id"], "msg_round_1")
+        self.assertEqual(event["status"], "done")
+        self.assertEqual(event["summary"], "updated app.txt")
+        self.assertEqual(event["files"], ["app.txt"])
+        self.assertIn("Progress (msg_round_1): editing app.txt", stderr.getvalue())
+
+        snap = event["review_snapshot"]
+        self.assertEqual(snap["status_delta_files"], ["app.txt"])
+        self.assertIn("app.txt", snap["diff_stat"])
+        self.assertEqual(bridge.list_inbox_files(bridge.inbox_dir_for_thread(self.thread_uuid, self.state_dir)), [])
+
+    def test_zero_lost_messages_when_reply_arrives_before_recv(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = bridge.main(
+                [
+                    "--state-dir",
+                    str(self.state_dir),
+                    "--codex-home",
+                    str(self.codex_home),
+                    "reply",
+                    "--thread",
+                    self.thread_uuid,
+                    "--msg-id",
+                    "msg_async_1",
+                    "--status",
+                    "done",
+                    "--summary",
+                    "delivered while offline",
+                ]
+            )
+        self.assertEqual(rc, 0)
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            rc = bridge.main(
+                [
+                    "--state-dir",
+                    str(self.state_dir),
+                    "--codex-home",
+                    str(self.codex_home),
+                    "recv",
+                    "--thread",
+                    self.thread_uuid,
+                    "--msg-id",
+                    "msg_async_1",
+                    "--timeout",
+                    "2",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        ev = json.loads(stdout.getvalue())
+        self.assertEqual(ev["summary"], "delivered while offline")
+
+    def test_stop_hook_ignores_earlier_turn_and_deduplicates_after_reply(self):
+        transcript = self.root / "rollout.jsonl"
+        lines = [
+            {"type": "turn_context", "payload": {"turn_id": "turn_1"}},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Unrelated earlier turn"}],
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "Earlier turn finished"}],
+                },
+            },
+            {"type": "turn_context", "payload": {"turn_id": "turn_2"}},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "[codex-bridge msg_id=msg_target_2]\nFix bug"}],
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "Bug fixed and tests passed"}],
+                },
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+        bridge.inbox_dir_for_thread(self.thread_uuid, self.state_dir)
+
+        def fire_hooks():
+            for payload in (
+                {
+                    "hook_event_name": "Stop",
+                    "session_id": self.thread_uuid,
+                    "turn_id": "turn_1",
+                    "transcript_path": str(transcript),
+                    "last_assistant_message": "Earlier turn finished",
+                },
+                {
+                    "hook_event_name": "Stop",
+                    "session_id": self.thread_uuid,
+                    "turn_id": "turn_2",
+                    "transcript_path": str(transcript),
+                },
+            ):
+                subprocess.run(
+                    [sys.executable, str(BRIDGE_SCRIPT), "--state-dir", str(self.state_dir), "hook-stop"],
+                    input=json.dumps(payload),
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+
+        t = threading.Thread(target=fire_hooks, daemon=True)
+        t.start()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            event = bridge.wait_for_inbox_message(
+                state_dir=self.state_dir,
+                thread_id=self.thread_uuid,
+                expected_msg_id="msg_target_2",
+                timeout=5.0,
+            )
+        t.join(timeout=5.0)
+
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event["source"], "stop_hook")
+        self.assertEqual(event["turn_id"], "turn_2")
+        self.assertEqual(event["msg_id"], "msg_target_2")
+        self.assertEqual(event["last_assistant_message"], "Bug fixed and tests passed")
+
+        bridge.mark_msg_replied(self.state_dir, self.thread_uuid, "msg_target_2")
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE_SCRIPT), "--state-dir", str(self.state_dir), "hook-stop"],
+            input=json.dumps(
+                {
+                    "hook_event_name": "Stop",
+                    "session_id": self.thread_uuid,
+                    "turn_id": "turn_2",
+                    "transcript_path": str(transcript),
+                }
+            ),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "{}")
+        self.assertEqual(bridge.list_inbox_files(bridge.inbox_dir_for_thread(self.thread_uuid, self.state_dir)), [])
+
+    def test_hook_stop_only_bound_and_fail_open(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            bridge.main(
+                [
+                    "--state-dir",
+                    str(self.state_dir),
+                    "--codex-home",
+                    str(self.codex_home),
+                    "bind",
+                    "--thread",
+                    self.thread_uuid,
+                ]
+            )
+        other_tid = "33333333-3333-4333-8333-333333333333"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(BRIDGE_SCRIPT),
+                "--state-dir",
+                str(self.state_dir),
+                "hook-stop",
+                "--only-bound",
+            ],
+            input=json.dumps({"session_id": other_tid, "last_assistant_message": "ignore me"}),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "{}")
+        self.assertFalse((self.state_dir / "inbox" / other_tid).exists())
+
+        proc2 = subprocess.run(
+            [sys.executable, str(BRIDGE_SCRIPT), "--state-dir", str(self.state_dir), "hook-stop"],
+            input="not-json",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 0)
+        self.assertEqual(proc2.stdout.strip(), "{}")
+
+    def test_send_returns_error_on_codex_queue_failure(self):
+        failing_codex = self._make_fake_codex("import sys\nprint('boom', file=sys.stderr)\nsys.exit(1)\n")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = bridge.main(
+                [
+                    "--state-dir",
+                    str(self.state_dir),
+                    "--codex-home",
+                    str(self.codex_home),
+                    "--codex-bin",
+                    str(failing_codex),
+                    "send",
+                    "--thread",
+                    self.thread_uuid,
+                    "--message",
+                    "hello",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("boom", stderr.getvalue())
+
+    def test_install_and_uninstall_hook_preserves_existing_hooks(self):
+        hooks_file = self.codex_home / "hooks.json"
+        original = {
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "/bin/echo keep-me"}]}],
+                "SessionStart": [],
+            }
+        }
+        hooks_file.write_text(json.dumps(original), encoding="utf-8")
+
+        for _ in range(2):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = bridge.main(
+                    [
+                        "--codex-home",
+                        str(self.codex_home),
+                        "--state-dir",
+                        str(self.state_dir),
+                        "install-hook",
+                        "--only-bound",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+
+        after_install = json.loads(hooks_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(after_install["hooks"]["Stop"]), 2)
+        cmd = after_install["hooks"]["Stop"][1]["hooks"][0]["command"]
+        self.assertIn("codex_bridge.py", cmd)
+        self.assertIn("--only-bound", cmd)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = bridge.main(["--codex-home", str(self.codex_home), "uninstall-hook"])
+        self.assertEqual(rc, 0)
+
+        after_uninstall = json.loads(hooks_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(after_uninstall["hooks"]["Stop"]), 1)
+        self.assertEqual(after_uninstall["hooks"]["Stop"][0]["hooks"][0]["command"], "/bin/echo keep-me")
+
+
+if __name__ == "__main__":
+    unittest.main()
